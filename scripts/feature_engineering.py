@@ -69,6 +69,33 @@ def add_cross_deductible_features(frame: pd.DataFrame) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
+# Group 1b: Per-insurer deductible positioning (relative to market)
+# ---------------------------------------------------------------------------
+
+@_register("deductible_ratios")
+def add_deductible_ratio_features(frame: pd.DataFrame) -> pd.DataFrame:
+    present = [c for c in ALL_DEDUCTIBLE_COLUMNS if c in frame.columns]
+    if len(present) < 2:
+        return frame
+
+    ded_matrix = frame[present].copy()
+    row_mean = ded_matrix.mean(axis=1).replace(0, np.nan)
+    row_median = ded_matrix.median(axis=1).replace(0, np.nan)
+    ranked = ded_matrix.rank(axis=1, method="average", na_option="keep")
+
+    extras: dict[str, pd.Series] = {}
+    for col in present:
+        letter = col.split("_")[1]
+        extras[f"fe_ded_{letter}_ratio_to_mean"] = frame[col] / row_mean
+        extras[f"fe_ded_{letter}_rank"] = ranked[col]
+
+    extras["fe_deductible_median"] = ded_matrix.median(axis=1)
+    extras["fe_deductible_cv"] = ded_matrix.std(axis=1) / row_mean
+
+    return frame.assign(**extras)
+
+
+# ---------------------------------------------------------------------------
 # Group 2: Actuarial interaction features
 # ---------------------------------------------------------------------------
 
@@ -104,6 +131,60 @@ def add_interaction_features(frame: pd.DataFrame) -> pd.DataFrame:
         extras["fe_power_x_age"] = frame["vehicle_power"] * frame["contractor_age"]
     if "vehicle_value_new" in frame.columns and "contractor_age" in frame.columns:
         extras["fe_value_x_age"] = frame["vehicle_value_new"] * frame["contractor_age"]
+
+    return frame.assign(**extras)
+
+
+# ---------------------------------------------------------------------------
+# Group 2b: Targeted features for hard insurers (E, I, K)
+# ---------------------------------------------------------------------------
+
+@_register("hard_insurer_targets")
+def add_hard_insurer_features(frame: pd.DataFrame) -> pd.DataFrame:
+    extras: dict[str, pd.Series] = {}
+
+    age = frame.get("contractor_age")
+    cfy = frame.get("claim_free_years")
+
+    if age is not None and cfy is not None:
+        extras["fe_is_young_new_driver"] = (
+            (age < 25) & (cfy <= 0)
+        ).astype("float64")
+
+        extras["fe_is_young_low_experience"] = (
+            (age < 30) & (cfy < 3)
+        ).astype("float64")
+
+        driving_years = (age - 18).clip(lower=1)
+        extras["fe_cfy_per_driving_year"] = cfy / driving_years
+
+        extras["fe_age_cfy_ratio"] = age / cfy.clip(lower=1)
+
+        age_bin = np.where(age < 25, 0,
+                  np.where(age < 35, 1,
+                  np.where(age < 50, 2, 3)))
+        cfy_bin = np.where(cfy <= 0, 0,
+                  np.where(cfy <= 5, 1,
+                  np.where(cfy <= 15, 2, 3)))
+        extras["fe_age_cfy_risk_tier"] = (age_bin * 4 + cfy_bin).astype("float64")
+
+    if age is not None and "vehicle_power" in frame.columns:
+        power = frame["vehicle_power"]
+        extras["fe_young_power_risk"] = (
+            (age < 25).astype("float64") * power
+        )
+
+    if cfy is not None and "vehicle_value_new" in frame.columns:
+        extras["fe_newdriver_value_risk"] = (
+            (cfy <= 0).astype("float64") * frame["vehicle_value_new"]
+        )
+
+    geo_cols = [c for c in frame.columns
+                if c.startswith("postal_code_") and "_within_" in c
+                and frame[c].dtype in ("float64", "int64", "Float64", "Int64")]
+    if geo_cols:
+        extras["fe_geo_amenity_sum"] = frame[geo_cols].sum(axis=1)
+        extras["fe_geo_amenity_max"] = frame[geo_cols].max(axis=1)
 
     return frame.assign(**extras)
 
@@ -218,6 +299,42 @@ def add_profile_admin_features(frame: pd.DataFrame) -> pd.DataFrame:
     ]
     if review_cols:
         extras["fe_n_missing_review_columns"] = frame[review_cols].isna().sum(axis=1).astype("float64")
+
+    return frame.assign(**extras)
+
+
+# ---------------------------------------------------------------------------
+# Group 4c: Non-linear transforms for heavy-tailed insurers
+# ---------------------------------------------------------------------------
+
+@_register("nonlinear_transforms")
+def add_nonlinear_transform_features(frame: pd.DataFrame) -> pd.DataFrame:
+    extras: dict[str, pd.Series] = {}
+
+    if "vehicle_value_new" in frame.columns:
+        extras["fe_log_vehicle_value"] = np.log1p(frame["vehicle_value_new"].clip(lower=0))
+
+    if "vehicle_power" in frame.columns:
+        extras["fe_log_vehicle_power"] = np.log1p(frame["vehicle_power"].clip(lower=0))
+        extras["fe_power_squared"] = frame["vehicle_power"] ** 2
+
+    if "contractor_age" in frame.columns:
+        age = frame["contractor_age"]
+        extras["fe_age_squared"] = age ** 2
+        extras["fe_age_bucket"] = pd.cut(
+            age, bins=[0, 22, 26, 35, 50, 65, 120], labels=False
+        ).astype("float64")
+
+    if "claim_free_years" in frame.columns:
+        cfy = frame["claim_free_years"]
+        extras["fe_claim_years_bucket"] = pd.cut(
+            cfy, bins=[-20, -1, 0, 3, 8, 15, 50], labels=False
+        ).astype("float64")
+
+    if "vehicle_planned_annual_mileage" in frame.columns:
+        extras["fe_log_mileage"] = np.log1p(
+            frame["vehicle_planned_annual_mileage"].clip(lower=0)
+        )
 
     return frame.assign(**extras)
 
