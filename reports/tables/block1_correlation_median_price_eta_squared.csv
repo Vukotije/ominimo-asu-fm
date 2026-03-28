@@ -1,0 +1,7 @@
+feature,eta_squared_vs_median_price,n_non_null
+payment_frequency,0.410669,539534
+vehicle_fuel_type,0.022037,539534
+postal_code_urban_category,0.012407,539002
+coverage,0.011985,539534
+province,0.009222,538107
+usage,,539534
