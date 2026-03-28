@@ -16,6 +16,7 @@ import seaborn as sns
 
 from eda_block1_common import (
     FIGURES_DIR,
+    REPORTS_DIR,
     SEGMENT_COLUMNS,
     TABLES_DIR,
     deductible_columns,
@@ -333,7 +334,7 @@ def write_findings_markdown(
     deductible_relationship: pd.DataFrame,
     segment_summary: pd.DataFrame,
 ) -> None:
-    findings_path = Path("reports") / "block1_key_findings.md"
+    findings_path = REPORTS_DIR / "block1_key_findings.md"
     top_missing = missingness.head(10)
     highest_quote = quote_rate.sort_values("quote_rate", ascending=False).iloc[0]
     lowest_quote = quote_rate.sort_values("quote_rate", ascending=True).iloc[0]
