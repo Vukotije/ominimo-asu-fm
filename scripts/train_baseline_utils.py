@@ -1,0 +1,381 @@
+#!/usr/bin/env python3
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from catboost import CatBoostRegressor, Pool
+
+try:
+    from eda_block1_common import ROOT_DIR, TABLES_DIR, apply_locked_preprocessing
+    from validation_utils import (
+        DEFAULT_RANDOM_SEED,
+        locked_block1_for_validation,
+        mae_on_non_null,
+    )
+except ModuleNotFoundError:
+    from scripts.eda_block1_common import ROOT_DIR, TABLES_DIR, apply_locked_preprocessing
+    from scripts.validation_utils import (
+        DEFAULT_RANDOM_SEED,
+        locked_block1_for_validation,
+        mae_on_non_null,
+    )
+
+
+BASELINE_PARAMS = {
+    "loss_function": "MAE",
+    "eval_metric": "MAE",
+    "iterations": 300,
+    "learning_rate": 0.1,
+    "depth": 6,
+    "random_seed": DEFAULT_RANDOM_SEED,
+    "verbose": False,
+    "allow_writing_files": False,
+}
+
+DEFAULT_POLICY_PATH = TABLES_DIR / "preprocessing_column_policy.csv"
+DEFAULT_FINAL_MODEL_ROOT = ROOT_DIR / "artifacts" / "models"
+DEFAULT_SUBMISSIONS_DIR = ROOT_DIR / "submissions"
+
+
+def load_training_frame_with_folds() -> tuple[pd.DataFrame, dict, pd.DataFrame]:
+    frame, metadata, policy = locked_block1_for_validation()
+    fold_table = pd.read_csv(TABLES_DIR / "block1_grouped_cv_folds.csv")
+    merged = frame.merge(fold_table, on="quote_id", how="inner")
+    return merged, metadata, policy
+
+
+def load_locked_policy(policy_path: Path | None = None) -> tuple[pd.DataFrame, Path]:
+    resolved_path = policy_path or DEFAULT_POLICY_PATH
+    policy = pd.read_csv(resolved_path)
+    return policy, resolved_path
+
+
+def load_locked_block(
+    block_name: str,
+    policy_path: Path | None = None,
+) -> tuple[pd.DataFrame, dict, pd.DataFrame, Path]:
+    policy, resolved_policy_path = load_locked_policy(policy_path)
+    frame, metadata, applied_policy = apply_locked_preprocessing(block_name, policy=policy)
+    return frame, metadata, applied_policy, resolved_policy_path
+
+
+def load_final_training_frame(policy_path: Path | None = None) -> tuple[pd.DataFrame, dict, pd.DataFrame, Path]:
+    return load_locked_block("block1", policy_path=policy_path)
+
+
+def baseline_feature_columns(metadata: dict, insurer: str) -> list[str]:
+    deductible_col = f"Insurer_{insurer}_deductible"
+    return metadata["kept_raw_feature_columns"] + metadata["kept_derived_columns"] + [deductible_col]
+
+
+def insurer_target_column(insurer: str) -> str:
+    return f"Insurer_{insurer}_price"
+
+
+def insurer_deductible_column(insurer: str) -> str:
+    return f"Insurer_{insurer}_deductible"
+
+
+def insurer_model_spec(metadata: dict, insurer: str) -> dict:
+    target_column = insurer_target_column(insurer)
+    deductible_column = insurer_deductible_column(insurer)
+    feature_columns = baseline_feature_columns(metadata, insurer)
+    return {
+        "insurer": insurer,
+        "target_column": target_column,
+        "deductible_column": deductible_column,
+        "feature_columns": feature_columns,
+    }
+
+
+def _prepare_catboost_features(frame: pd.DataFrame, feature_columns: list[str]) -> tuple[pd.DataFrame, list[str]]:
+    missing_columns = [column for column in feature_columns if column not in frame.columns]
+    if missing_columns:
+        raise ValueError(f"Missing required feature columns: {missing_columns}")
+    features = frame[feature_columns].copy()
+    cat_features: list[str] = []
+
+    for column in features.columns:
+        series = features[column]
+        if pd.api.types.is_datetime64_any_dtype(series):
+            features[column] = series.dt.strftime("%Y-%m-%d").fillna("<NA>")
+            cat_features.append(column)
+        elif pd.api.types.is_bool_dtype(series):
+            features[column] = series.astype("float64")
+        elif pd.api.types.is_object_dtype(series) or pd.api.types.is_string_dtype(series) or pd.api.types.is_categorical_dtype(series):
+            features[column] = series.astype("string").fillna("<NA>")
+            cat_features.append(column)
+        else:
+            features[column] = pd.to_numeric(series, errors="coerce")
+
+    return features, cat_features
+
+
+def build_train_valid_pools(
+    train_frame: pd.DataFrame,
+    valid_frame: pd.DataFrame,
+    feature_columns: list[str],
+    target_column: str,
+) -> tuple[Pool, Pool, list[str]]:
+    train_features, cat_features = _prepare_catboost_features(train_frame, feature_columns)
+    valid_features, _ = _prepare_catboost_features(valid_frame, feature_columns)
+    train_pool = Pool(train_features, label=train_frame[target_column], cat_features=cat_features)
+    valid_pool = Pool(valid_features, label=valid_frame[target_column], cat_features=cat_features)
+    return train_pool, valid_pool, cat_features
+
+
+def build_training_pool(
+    frame: pd.DataFrame,
+    feature_columns: list[str],
+    target_column: str,
+) -> tuple[Pool, list[str]]:
+    features, cat_features = _prepare_catboost_features(frame, feature_columns)
+    train_pool = Pool(features, label=frame[target_column], cat_features=cat_features)
+    return train_pool, cat_features
+
+
+def build_inference_pool(frame: pd.DataFrame, feature_columns: list[str]) -> tuple[Pool, list[str]]:
+    features, cat_features = _prepare_catboost_features(frame, feature_columns)
+    inference_pool = Pool(features, cat_features=cat_features)
+    return inference_pool, cat_features
+
+
+def train_single_fold_model(
+    train_frame: pd.DataFrame,
+    valid_frame: pd.DataFrame,
+    feature_columns: list[str],
+    target_column: str,
+    params: dict | None = None,
+) -> tuple[CatBoostRegressor, np.ndarray, list[str]]:
+    params = {**BASELINE_PARAMS, **(params or {})}
+    train_pool, valid_pool, cat_features = build_train_valid_pools(
+        train_frame,
+        valid_frame,
+        feature_columns,
+        target_column,
+    )
+    model = CatBoostRegressor(**params)
+    model.fit(train_pool, eval_set=valid_pool, use_best_model=True, early_stopping_rounds=50)
+    predictions = model.predict(valid_pool)
+    return model, predictions, cat_features
+
+
+def train_full_insurer_model(
+    frame: pd.DataFrame,
+    metadata: dict,
+    insurer: str,
+    params: dict | None = None,
+    train_limit: int | None = None,
+) -> tuple[CatBoostRegressor, dict, dict]:
+    params = {**BASELINE_PARAMS, **(params or {})}
+    spec = insurer_model_spec(metadata, insurer)
+    target_column = spec["target_column"]
+    feature_columns = spec["feature_columns"]
+    training_frame = frame.loc[frame[target_column].notna(), ["quote_id", target_column, *feature_columns]].copy()
+    if train_limit is not None:
+        training_frame = training_frame.head(train_limit).copy()
+
+    train_pool, cat_features = build_training_pool(training_frame, feature_columns, target_column)
+    model = CatBoostRegressor(**params)
+    model.fit(train_pool)
+
+    training_info = {
+        "insurer": insurer,
+        "target_column": target_column,
+        "deductible_column": spec["deductible_column"],
+        "n_training_rows": int(len(training_frame)),
+        "n_feature_columns": int(len(feature_columns)),
+        "n_categorical_features": int(len(cat_features)),
+    }
+    return model, spec, training_info
+
+
+def predict_frame_with_model(
+    model: CatBoostRegressor,
+    frame: pd.DataFrame,
+    feature_columns: list[str],
+) -> pd.Series:
+    inference_pool, _ = build_inference_pool(frame, feature_columns)
+    predictions = model.predict(inference_pool)
+    return pd.Series(predictions, index=frame.index)
+
+
+def artifact_dir_for_prefix(output_prefix: str) -> Path:
+    return DEFAULT_FINAL_MODEL_ROOT / output_prefix
+
+
+def save_model_bundle(
+    model: CatBoostRegressor,
+    artifact_dir: Path,
+    insurer: str,
+    model_metadata: dict,
+) -> dict:
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    model_path = artifact_dir / f"insurer_{insurer}.cbm"
+    metadata_path = artifact_dir / f"insurer_{insurer}.json"
+    model.save_model(str(model_path))
+    metadata_path.write_text(json.dumps(model_metadata, indent=2), encoding="utf-8")
+    return {
+        "model_path": str(model_path),
+        "metadata_path": str(metadata_path),
+    }
+
+
+def load_model_bundle(artifact_dir: Path, insurer: str) -> tuple[CatBoostRegressor, dict]:
+    model_path = artifact_dir / f"insurer_{insurer}.cbm"
+    metadata_path = artifact_dir / f"insurer_{insurer}.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    model = CatBoostRegressor()
+    model.load_model(str(model_path))
+    return model, metadata
+
+
+def build_fold_score_row(
+    insurer: str,
+    fold_id: int,
+    valid_frame: pd.DataFrame,
+    target_column: str,
+    predictions: np.ndarray,
+) -> dict:
+    mae, n_scored_rows, abs_error_sum = mae_on_non_null(valid_frame[target_column], pd.Series(predictions, index=valid_frame.index))
+    return {
+        "fold_id": int(fold_id),
+        "insurer": insurer,
+        "price_column": target_column,
+        "n_scored_rows": n_scored_rows,
+        "mae": mae,
+        "pooled_contribution_abs_error_sum": abs_error_sum,
+    }
+
+
+def build_oof_rows(
+    insurer: str,
+    fold_id: int,
+    valid_frame: pd.DataFrame,
+    target_column: str,
+    deductible_column: str,
+    predictions: np.ndarray,
+) -> pd.DataFrame:
+    out = pd.DataFrame(
+        {
+            "quote_id": valid_frame["quote_id"].to_numpy(),
+            "fold_id": int(fold_id),
+            "insurer": insurer,
+            "target_column": target_column,
+            "deductible_column": deductible_column,
+            "y_true": valid_frame[target_column].to_numpy(),
+            "y_pred": predictions,
+        }
+    )
+    out["abs_error"] = (out["y_true"] - out["y_pred"]).abs()
+    return out
+
+
+def summarize_fold_scores(fold_scores: pd.DataFrame) -> pd.DataFrame:
+    insurer_summary = (
+        fold_scores.groupby("insurer")
+        .agg(
+            folds=("fold_id", "nunique"),
+            total_scored_rows=("n_scored_rows", "sum"),
+            mean_mae=("mae", "mean"),
+            std_mae=("mae", "std"),
+            abs_error_sum=("pooled_contribution_abs_error_sum", "sum"),
+        )
+        .reset_index()
+        .sort_values("insurer")
+    )
+    total_abs_error = float(fold_scores["pooled_contribution_abs_error_sum"].sum())
+    total_scored_rows = int(fold_scores["n_scored_rows"].sum())
+    pooled_mae = total_abs_error / total_scored_rows if total_scored_rows else np.nan
+
+    overall_row = pd.DataFrame(
+        [
+            {
+                "insurer": "OVERALL",
+                "folds": int(fold_scores["fold_id"].nunique()),
+                "total_scored_rows": total_scored_rows,
+                "mean_mae": pooled_mae,
+                "std_mae": np.nan,
+                "abs_error_sum": total_abs_error,
+            }
+        ]
+    )
+    return pd.concat([insurer_summary, overall_row], ignore_index=True)
+
+
+def verify_oof_coverage(
+    oof_predictions: pd.DataFrame,
+    frame: pd.DataFrame,
+    expected_rows: int | None = None,
+) -> dict:
+    if expected_rows is None:
+        insurers = sorted(oof_predictions["insurer"].unique().tolist())
+        price_columns = [f"Insurer_{insurer}_price" for insurer in insurers if f"Insurer_{insurer}_price" in frame.columns]
+        expected_rows = 0
+        for price_column in price_columns:
+            expected_rows += int(frame[price_column].notna().sum())
+    duplicate_pairs = int(oof_predictions.duplicated(subset=["quote_id", "insurer"]).sum())
+    actual_rows = int(len(oof_predictions))
+    return {
+        "expected_scored_rows": int(expected_rows),
+        "actual_oof_rows": actual_rows,
+        "duplicate_quote_insurer_pairs": duplicate_pairs,
+        "coverage_matches_expected": expected_rows == actual_rows and duplicate_pairs == 0,
+    }
+
+
+def write_baseline_markdown(
+    summary: pd.DataFrame,
+    coverage: dict,
+    params: dict,
+    output_path: Path,
+    run_label: str = "CatBoost Baseline",
+    scope_lines: list[str] | None = None,
+    validation_label: str = "grouped 5-fold CV from `reports/tables/block1_grouped_cv_folds.csv`",
+) -> None:
+    insurer_rows = summary[summary["insurer"] != "OVERALL"].copy()
+    easiest = insurer_rows.sort_values("mean_mae").iloc[0]
+    hardest = insurer_rows.sort_values("mean_mae", ascending=False).iloc[0]
+    overall = summary[summary["insurer"] == "OVERALL"].iloc[0]
+    scope_lines = scope_lines or []
+
+    lines = [
+        f"# {run_label}",
+        "",
+        "## Setup",
+        "",
+        "- Model family: `CatBoostRegressor`",
+        "- One separate model per insurer",
+        f"- Validation: {validation_label}",
+        f"- Parameters: `{json.dumps(params, sort_keys=True)}`",
+    ]
+    if scope_lines:
+        lines.extend(["", "## Scope", "", *scope_lines])
+    lines.extend(
+        [
+            "",
+            "## Results",
+            "",
+            f"- Pooled grouped-CV MAE: `{overall['mean_mae']:.6f}`",
+            f"- Easiest insurer by mean MAE: `{easiest['insurer']}` at `{easiest['mean_mae']:.6f}`",
+            f"- Hardest insurer by mean MAE: `{hardest['insurer']}` at `{hardest['mean_mae']:.6f}`",
+            "",
+            "## OOF Coverage",
+            "",
+            f"- Expected scored insurer-row pairs: `{coverage['expected_scored_rows']}`",
+            f"- Actual OOF prediction rows: `{coverage['actual_oof_rows']}`",
+            f"- Duplicate quote/insurer prediction pairs: `{coverage['duplicate_quote_insurer_pairs']}`",
+            f"- Coverage matches expectation: `{coverage['coverage_matches_expected']}`",
+            "",
+            "## Notes",
+            "",
+            "- This is the first simple grouped-CV baseline and is meant to establish a trustworthy benchmark rather than a tuned final model.",
+            "- Review-band sparse columns remain included because the locked preprocessing contract keeps them for baseline v1.",
+            "- Exact duplicate dropping was not applied in this first baseline.",
+        ]
+    )
+    output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
