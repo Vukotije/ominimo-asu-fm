@@ -39,6 +39,68 @@ BASELINE_PARAMS = {
 DEFAULT_POLICY_PATH = TABLES_DIR / "preprocessing_column_policy.csv"
 DEFAULT_FINAL_MODEL_ROOT = ROOT_DIR / "artifacts" / "models"
 DEFAULT_SUBMISSIONS_DIR = ROOT_DIR / "submissions"
+DEFAULT_FEATURE_VARIANT = "raw_derived_deductible_with_sparse"
+CURRENT_DEFAULT_VARIANT = DEFAULT_FEATURE_VARIANT
+FEATURE_VARIANT_ORDER = [
+    "raw_only",
+    "raw_plus_deductible",
+    "raw_plus_derived",
+    "raw_derived_deductible",
+    "raw_derived_deductible_no_sparse",
+    "raw_derived_deductible_with_sparse",
+    "raw_derived_deductible_aggregated",
+    "raw_derived_deductible_no_sparse_aggregated",
+]
+FEATURE_VARIANT_SPECS = {
+    "raw_only": {
+        "uses_deductible": False,
+        "uses_derived": False,
+        "uses_sparse_columns": True,
+        "uses_duplicate_aggregation": False,
+    },
+    "raw_plus_deductible": {
+        "uses_deductible": True,
+        "uses_derived": False,
+        "uses_sparse_columns": True,
+        "uses_duplicate_aggregation": False,
+    },
+    "raw_plus_derived": {
+        "uses_deductible": False,
+        "uses_derived": True,
+        "uses_sparse_columns": True,
+        "uses_duplicate_aggregation": False,
+    },
+    "raw_derived_deductible": {
+        "uses_deductible": True,
+        "uses_derived": True,
+        "uses_sparse_columns": True,
+        "uses_duplicate_aggregation": False,
+    },
+    "raw_derived_deductible_no_sparse": {
+        "uses_deductible": True,
+        "uses_derived": True,
+        "uses_sparse_columns": False,
+        "uses_duplicate_aggregation": False,
+    },
+    "raw_derived_deductible_with_sparse": {
+        "uses_deductible": True,
+        "uses_derived": True,
+        "uses_sparse_columns": True,
+        "uses_duplicate_aggregation": False,
+    },
+    "raw_derived_deductible_aggregated": {
+        "uses_deductible": True,
+        "uses_derived": True,
+        "uses_sparse_columns": True,
+        "uses_duplicate_aggregation": True,
+    },
+    "raw_derived_deductible_no_sparse_aggregated": {
+        "uses_deductible": True,
+        "uses_derived": True,
+        "uses_sparse_columns": False,
+        "uses_duplicate_aggregation": True,
+    },
+}
 
 
 def load_training_frame_with_folds() -> tuple[pd.DataFrame, dict, pd.DataFrame]:
@@ -67,9 +129,47 @@ def load_final_training_frame(policy_path: Path | None = None) -> tuple[pd.DataF
     return load_locked_block("block1", policy_path=policy_path)
 
 
-def baseline_feature_columns(metadata: dict, insurer: str) -> list[str]:
-    deductible_col = f"Insurer_{insurer}_deductible"
-    return metadata["kept_raw_feature_columns"] + metadata["kept_derived_columns"] + [deductible_col]
+def feature_variant_spec(variant_id: str = DEFAULT_FEATURE_VARIANT) -> dict:
+    if variant_id not in FEATURE_VARIANT_SPECS:
+        raise ValueError(f"Unknown feature variant: {variant_id}")
+    return FEATURE_VARIANT_SPECS[variant_id]
+
+
+def available_feature_variants() -> list[str]:
+    return FEATURE_VARIANT_ORDER.copy()
+
+
+def unique_preserving_order(columns: list[str]) -> list[str]:
+    seen: set[str] = set()
+    output: list[str] = []
+    for column in columns:
+        if column not in seen:
+            seen.add(column)
+            output.append(column)
+    return output
+
+
+def raw_profile_feature_columns(metadata: dict) -> list[str]:
+    return metadata["kept_raw_feature_columns"]
+
+
+def baseline_feature_columns(
+    metadata: dict,
+    insurer: str,
+    variant_id: str = DEFAULT_FEATURE_VARIANT,
+) -> list[str]:
+    spec = feature_variant_spec(variant_id)
+    review_columns = set(metadata["review_columns_kept"])
+    raw_columns = [
+        column
+        for column in metadata["kept_raw_feature_columns"]
+        if spec["uses_sparse_columns"] or column not in review_columns
+    ]
+    derived_columns = metadata["kept_derived_columns"] if spec["uses_derived"] else []
+    feature_columns = [*raw_columns, *derived_columns]
+    if spec["uses_deductible"]:
+        feature_columns.append(insurer_deductible_column(insurer))
+    return feature_columns
 
 
 def insurer_target_column(insurer: str) -> str:
@@ -83,7 +183,7 @@ def insurer_deductible_column(insurer: str) -> str:
 def insurer_model_spec(metadata: dict, insurer: str) -> dict:
     target_column = insurer_target_column(insurer)
     deductible_column = insurer_deductible_column(insurer)
-    feature_columns = baseline_feature_columns(metadata, insurer)
+    feature_columns = baseline_feature_columns(metadata, insurer, variant_id=DEFAULT_FEATURE_VARIANT)
     return {
         "insurer": insurer,
         "target_column": target_column,
@@ -144,6 +244,38 @@ def build_inference_pool(frame: pd.DataFrame, feature_columns: list[str]) -> tup
     return inference_pool, cat_features
 
 
+def aggregate_duplicate_profiles_for_training(
+    training_frame: pd.DataFrame,
+    target_column: str,
+    feature_columns: list[str],
+    raw_profile_columns: list[str],
+) -> tuple[pd.DataFrame, dict]:
+    required_columns = unique_preserving_order(["quote_id", target_column, *feature_columns, *raw_profile_columns])
+    present_columns = [column for column in required_columns if column in training_frame.columns]
+    working = training_frame[present_columns].copy()
+    group_hash = pd.util.hash_pandas_object(working[raw_profile_columns], index=False).map(
+        lambda value: f"{int(value):016x}"
+    )
+    working["_raw_profile_hash"] = group_hash
+
+    aggregation_map = {"quote_id": "first", target_column: "mean"}
+    for column in feature_columns:
+        aggregation_map[column] = "first"
+
+    aggregated = (
+        working.groupby("_raw_profile_hash", sort=False, as_index=False)
+        .agg(aggregation_map)
+        .drop(columns=["_raw_profile_hash"])
+    )
+    aggregated = aggregated[["quote_id", target_column, *feature_columns]].copy()
+    stats = {
+        "train_rows_before_aggregation": int(len(training_frame)),
+        "train_rows_after_aggregation": int(len(aggregated)),
+        "rows_removed_by_aggregation": int(len(training_frame) - len(aggregated)),
+    }
+    return aggregated, stats
+
+
 def train_single_fold_model(
     train_frame: pd.DataFrame,
     valid_frame: pd.DataFrame,
@@ -170,9 +302,11 @@ def train_full_insurer_model(
     insurer: str,
     params: dict | None = None,
     train_limit: int | None = None,
+    variant_id: str = DEFAULT_FEATURE_VARIANT,
 ) -> tuple[CatBoostRegressor, dict, dict]:
     params = {**BASELINE_PARAMS, **(params or {})}
     spec = insurer_model_spec(metadata, insurer)
+    spec["feature_columns"] = baseline_feature_columns(metadata, insurer, variant_id=variant_id)
     target_column = spec["target_column"]
     feature_columns = spec["feature_columns"]
     training_frame = frame.loc[frame[target_column].notna(), ["quote_id", target_column, *feature_columns]].copy()
