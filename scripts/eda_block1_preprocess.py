@@ -10,9 +10,10 @@ from eda_block1_common import (
     DATE_COLUMNS,
     TABLES_DIR,
     add_derived_columns,
+    block_path,
     deductible_columns,
     ensure_output_dirs,
-    load_block1_csv,
+    load_block_csv,
     normalize_yes_no_columns,
     parse_date_columns,
     price_columns,
@@ -34,13 +35,15 @@ DERIVED_COLUMNS = [
 ]
 
 
-def preprocess_block1() -> tuple[pd.DataFrame, dict]:
-    frame = load_block1_csv()
+def preprocess_block(block_name: str, include_segment_bins: bool = True) -> tuple[pd.DataFrame, dict]:
+    frame = load_block_csv(block_name)
     frame = parse_date_columns(frame)
     frame, normalized_columns = normalize_yes_no_columns(frame)
-    frame, reference_date = add_derived_columns(frame)
+    frame, reference_date = add_derived_columns(frame, include_segment_bins=include_segment_bins)
 
     metadata = {
+        "block_name": block_name,
+        "source_path": str(block_path(block_name)),
         "row_count": int(len(frame)),
         "column_count": int(frame.shape[1]),
         "date_columns": [column for column in DATE_COLUMNS if column in frame.columns],
@@ -51,6 +54,10 @@ def preprocess_block1() -> tuple[pd.DataFrame, dict]:
         "reference_date": reference_date.strftime("%Y-%m-%d"),
     }
     return frame, metadata
+
+
+def preprocess_block1() -> tuple[pd.DataFrame, dict]:
+    return preprocess_block("block1")
 
 
 def build_preprocessing_summary(frame: pd.DataFrame, metadata: dict) -> pd.DataFrame:
@@ -93,6 +100,7 @@ def write_markdown_summary(metadata: dict) -> None:
     lines = [
         "# Block1 Preprocessing Summary",
         "",
+        f"- Source file: `{metadata['source_path']}`",
         f"- Reference date used for derived age and time deltas: `{metadata['reference_date']}`",
         f"- Parsed date columns: `{', '.join(metadata['date_columns'])}`",
         f"- Normalized yes/no columns: `{', '.join(metadata['normalized_yes_no_columns'])}`",
