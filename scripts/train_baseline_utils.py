@@ -36,9 +36,31 @@ BASELINE_PARAMS = {
     "allow_writing_files": False,
 }
 
+TUNED_PARAMS = {
+    "loss_function": "MAE",
+    "eval_metric": "MAE",
+    "iterations": 1500,
+    "learning_rate": 0.03,
+    "depth": 8,
+    "l2_leaf_reg": 3,
+    "early_stopping_rounds": 100,
+    "random_seed": DEFAULT_RANDOM_SEED,
+    "verbose": False,
+    "allow_writing_files": False,
+}
+
+PER_INSURER_OVERRIDES: dict[str, dict] = {}
+
+NAMED_PARAM_PRESETS = {
+    "baseline": BASELINE_PARAMS,
+    "tuned": TUNED_PARAMS,
+}
+
 DEFAULT_POLICY_PATH = TABLES_DIR / "preprocessing_column_policy.csv"
 DEFAULT_FINAL_MODEL_ROOT = ROOT_DIR / "artifacts" / "models"
 DEFAULT_SUBMISSIONS_DIR = ROOT_DIR / "submissions"
+ALL_DEDUCTIBLE_COLUMNS = [f"Insurer_{letter}_deductible" for letter in "ABCDEFGHIJK"]
+
 DEFAULT_FEATURE_VARIANT = "raw_derived_deductible_with_sparse"
 CURRENT_DEFAULT_VARIANT = DEFAULT_FEATURE_VARIANT
 FEATURE_VARIANT_ORDER = [
@@ -50,6 +72,9 @@ FEATURE_VARIANT_ORDER = [
     "raw_derived_deductible_with_sparse",
     "raw_derived_deductible_aggregated",
     "raw_derived_deductible_no_sparse_aggregated",
+    "engineered_v1",
+    "engineered_v1_all_deductibles",
+    "engineered_v1_all_deductibles_no_sparse",
 ]
 FEATURE_VARIANT_SPECS = {
     "raw_only": {
@@ -57,48 +82,88 @@ FEATURE_VARIANT_SPECS = {
         "uses_derived": False,
         "uses_sparse_columns": True,
         "uses_duplicate_aggregation": False,
+        "uses_engineered": False,
+        "uses_all_deductibles": False,
     },
     "raw_plus_deductible": {
         "uses_deductible": True,
         "uses_derived": False,
         "uses_sparse_columns": True,
         "uses_duplicate_aggregation": False,
+        "uses_engineered": False,
+        "uses_all_deductibles": False,
     },
     "raw_plus_derived": {
         "uses_deductible": False,
         "uses_derived": True,
         "uses_sparse_columns": True,
         "uses_duplicate_aggregation": False,
+        "uses_engineered": False,
+        "uses_all_deductibles": False,
     },
     "raw_derived_deductible": {
         "uses_deductible": True,
         "uses_derived": True,
         "uses_sparse_columns": True,
         "uses_duplicate_aggregation": False,
+        "uses_engineered": False,
+        "uses_all_deductibles": False,
     },
     "raw_derived_deductible_no_sparse": {
         "uses_deductible": True,
         "uses_derived": True,
         "uses_sparse_columns": False,
         "uses_duplicate_aggregation": False,
+        "uses_engineered": False,
+        "uses_all_deductibles": False,
     },
     "raw_derived_deductible_with_sparse": {
         "uses_deductible": True,
         "uses_derived": True,
         "uses_sparse_columns": True,
         "uses_duplicate_aggregation": False,
+        "uses_engineered": False,
+        "uses_all_deductibles": False,
     },
     "raw_derived_deductible_aggregated": {
         "uses_deductible": True,
         "uses_derived": True,
         "uses_sparse_columns": True,
         "uses_duplicate_aggregation": True,
+        "uses_engineered": False,
+        "uses_all_deductibles": False,
     },
     "raw_derived_deductible_no_sparse_aggregated": {
         "uses_deductible": True,
         "uses_derived": True,
         "uses_sparse_columns": False,
         "uses_duplicate_aggregation": True,
+        "uses_engineered": False,
+        "uses_all_deductibles": False,
+    },
+    "engineered_v1": {
+        "uses_deductible": True,
+        "uses_derived": True,
+        "uses_sparse_columns": True,
+        "uses_duplicate_aggregation": False,
+        "uses_engineered": True,
+        "uses_all_deductibles": False,
+    },
+    "engineered_v1_all_deductibles": {
+        "uses_deductible": True,
+        "uses_derived": True,
+        "uses_sparse_columns": True,
+        "uses_duplicate_aggregation": False,
+        "uses_engineered": True,
+        "uses_all_deductibles": True,
+    },
+    "engineered_v1_all_deductibles_no_sparse": {
+        "uses_deductible": True,
+        "uses_derived": True,
+        "uses_sparse_columns": False,
+        "uses_duplicate_aggregation": False,
+        "uses_engineered": True,
+        "uses_all_deductibles": True,
     },
 }
 
@@ -157,6 +222,7 @@ def baseline_feature_columns(
     metadata: dict,
     insurer: str,
     variant_id: str = DEFAULT_FEATURE_VARIANT,
+    frame: pd.DataFrame | None = None,
 ) -> list[str]:
     spec = feature_variant_spec(variant_id)
     review_columns = set(metadata["review_columns_kept"])
@@ -167,9 +233,16 @@ def baseline_feature_columns(
     ]
     derived_columns = metadata["kept_derived_columns"] if spec["uses_derived"] else []
     feature_columns = [*raw_columns, *derived_columns]
-    if spec["uses_deductible"]:
+    if spec.get("uses_all_deductibles"):
+        for dc in ALL_DEDUCTIBLE_COLUMNS:
+            if frame is None or dc in frame.columns:
+                feature_columns.append(dc)
+    elif spec["uses_deductible"]:
         feature_columns.append(insurer_deductible_column(insurer))
-    return feature_columns
+    if spec.get("uses_engineered") and frame is not None:
+        fe_columns = [c for c in frame.columns if c.startswith("fe_")]
+        feature_columns.extend(fe_columns)
+    return unique_preserving_order(feature_columns)
 
 
 def insurer_target_column(insurer: str) -> str:
@@ -282,8 +355,17 @@ def train_single_fold_model(
     feature_columns: list[str],
     target_column: str,
     params: dict | None = None,
+    log_target: bool = False,
 ) -> tuple[CatBoostRegressor, np.ndarray, list[str]]:
     params = {**BASELINE_PARAMS, **(params or {})}
+    early_stopping = params.pop("early_stopping_rounds", 50)
+
+    if log_target:
+        train_frame = train_frame.copy()
+        valid_frame = valid_frame.copy()
+        train_frame[target_column] = np.log1p(train_frame[target_column])
+        valid_frame[target_column] = np.log1p(valid_frame[target_column])
+
     train_pool, valid_pool, cat_features = build_train_valid_pools(
         train_frame,
         valid_frame,
@@ -291,8 +373,13 @@ def train_single_fold_model(
         target_column,
     )
     model = CatBoostRegressor(**params)
-    model.fit(train_pool, eval_set=valid_pool, use_best_model=True, early_stopping_rounds=50)
+    model.fit(train_pool, eval_set=valid_pool, use_best_model=True, early_stopping_rounds=early_stopping)
     predictions = model.predict(valid_pool)
+
+    if log_target:
+        predictions = np.expm1(predictions)
+        predictions = np.clip(predictions, 0, None)
+
     return model, predictions, cat_features
 
 
@@ -306,7 +393,7 @@ def train_full_insurer_model(
 ) -> tuple[CatBoostRegressor, dict, dict]:
     params = {**BASELINE_PARAMS, **(params or {})}
     spec = insurer_model_spec(metadata, insurer)
-    spec["feature_columns"] = baseline_feature_columns(metadata, insurer, variant_id=variant_id)
+    spec["feature_columns"] = baseline_feature_columns(metadata, insurer, variant_id=variant_id, frame=frame)
     target_column = spec["target_column"]
     feature_columns = spec["feature_columns"]
     training_frame = frame.loc[frame[target_column].notna(), ["quote_id", target_column, *feature_columns]].copy()

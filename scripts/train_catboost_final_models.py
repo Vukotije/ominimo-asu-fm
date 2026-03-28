@@ -10,18 +10,24 @@ import pandas as pd
 
 try:
     from eda_block1_common import REPORTS_DIR, TABLES_DIR, ensure_output_dirs
+    from feature_engineering import add_all_engineered_features
     from train_baseline_utils import (
         BASELINE_PARAMS,
+        NAMED_PARAM_PRESETS,
         artifact_dir_for_prefix,
+        feature_variant_spec,
         load_final_training_frame,
         save_model_bundle,
         train_full_insurer_model,
     )
 except ModuleNotFoundError:
     from scripts.eda_block1_common import REPORTS_DIR, TABLES_DIR, ensure_output_dirs
+    from scripts.feature_engineering import add_all_engineered_features
     from scripts.train_baseline_utils import (
         BASELINE_PARAMS,
+        NAMED_PARAM_PRESETS,
         artifact_dir_for_prefix,
+        feature_variant_spec,
         load_final_training_frame,
         save_model_bundle,
         train_full_insurer_model,
@@ -39,6 +45,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-prefix", default="catboost_final", help="Prefix for artifacts and reports.")
     parser.add_argument("--artifact-dir", default=None, help="Optional explicit artifact directory.")
     parser.add_argument("--policy-path", default=None, help="Optional preprocessing policy CSV path.")
+    parser.add_argument("--feature-variant", default=None, help="Feature variant id.")
+    parser.add_argument("--params-preset", default=None, choices=list(NAMED_PARAM_PRESETS.keys()), help="Named parameter preset.")
     return parser.parse_args()
 
 
@@ -83,16 +91,27 @@ def main() -> None:
     args = parse_args()
     ensure_output_dirs()
     selected_insurers = parse_insurers(args.insurers)
-    params = dict(BASELINE_PARAMS)
+    if args.params_preset:
+        params = dict(NAMED_PARAM_PRESETS[args.params_preset])
+    else:
+        params = dict(BASELINE_PARAMS)
     if args.iterations is not None:
         params["iterations"] = args.iterations
 
     artifact_dir = Path(args.artifact_dir) if args.artifact_dir else artifact_dir_for_prefix(args.output_prefix)
     artifact_dir.mkdir(parents=True, exist_ok=True)
 
+    variant_id = args.feature_variant
+    needs_fe = variant_id is not None and feature_variant_spec(variant_id).get("uses_engineered")
+
     frame, metadata, policy, policy_path = load_final_training_frame(
         policy_path=Path(args.policy_path) if args.policy_path else None
     )
+    if needs_fe:
+        print(f"Applying feature engineering for variant={variant_id}...", flush=True)
+        frame = add_all_engineered_features(frame)
+        frame = frame.copy()
+
     artifact_policy_path = artifact_dir / "preprocessing_column_policy.csv"
     policy.to_csv(artifact_policy_path, index=False)
 
@@ -105,6 +124,7 @@ def main() -> None:
             insurer=insurer,
             params=params,
             train_limit=args.train_limit,
+            variant_id=variant_id or "raw_derived_deductible_with_sparse",
         )
         bundle_metadata = {
             "insurer": insurer,
@@ -141,6 +161,8 @@ def main() -> None:
         "artifact_dir": str(artifact_dir),
         "policy_source_path": str(policy_path),
         "artifact_policy_path": str(artifact_policy_path),
+        "feature_variant": variant_id,
+        "uses_engineered": needs_fe,
         "insurers": selected_insurers,
         "params": params,
         "train_limit": args.train_limit,

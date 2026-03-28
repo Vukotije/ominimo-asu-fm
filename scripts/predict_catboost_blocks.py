@@ -10,6 +10,7 @@ import pandas as pd
 
 try:
     from eda_block1_common import ensure_output_dirs
+    from feature_engineering import add_all_engineered_features
     from train_baseline_utils import (
         DEFAULT_SUBMISSIONS_DIR,
         artifact_dir_for_prefix,
@@ -19,6 +20,7 @@ try:
     )
 except ModuleNotFoundError:
     from scripts.eda_block1_common import ensure_output_dirs
+    from scripts.feature_engineering import add_all_engineered_features
     from scripts.train_baseline_utils import (
         DEFAULT_SUBMISSIONS_DIR,
         artifact_dir_for_prefix,
@@ -83,9 +85,19 @@ def main() -> None:
 
     policy_path = Path(args.policy_path) if args.policy_path else default_policy_for_artifact_dir(artifact_dir)
 
+    run_metadata_path = artifact_dir / "run_metadata.json"
+    needs_fe = False
+    if run_metadata_path.exists():
+        run_meta = json.loads(run_metadata_path.read_text(encoding="utf-8"))
+        needs_fe = run_meta.get("uses_engineered", False)
+
     summary_rows: list[dict] = []
     for block_name in blocks:
         frame, _, _, resolved_policy_path = load_locked_block(block_name, policy_path=policy_path)
+        if needs_fe:
+            print(f"Applying feature engineering to {block_name}...", flush=True)
+            frame = add_all_engineered_features(frame)
+            frame = frame.copy()
         predictions = pd.DataFrame({"quote_id": frame["quote_id"].to_numpy()})
         for insurer in INSURERS:
             model, bundle_metadata = load_model_bundle(artifact_dir, insurer)
