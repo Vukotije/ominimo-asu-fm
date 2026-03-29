@@ -167,6 +167,86 @@ FEATURE_VARIANT_SPECS = {
     },
 }
 
+INSURER_DIAGNOSTIC_DEFAULTS = {
+    "log_ratio_threshold": 8.0,
+    "outlier_share_threshold": 0.01,
+    "coverage_median_spread_ratio_threshold": 1.35,
+    "coverage_min_rows_for_split": 500,
+    "outlier_iqr_multiplier": 3.0,
+}
+
+TARGET_TRANSFORM_VARIANTS = {
+    "raw": {"log_target": False, "robust_tail_weighting": False},
+    "log1p": {"log_target": True, "robust_tail_weighting": False},
+    "robust_tail": {"log_target": False, "robust_tail_weighting": True},
+}
+
+FEATURE_FAMILY_ORDER = [
+    "risk_core",
+    "vehicle_core",
+    "geo_core",
+    "deductible_core",
+    "engineered_core",
+    "other",
+]
+MANDATORY_CORE_FEATURES = {
+    "payment_frequency",
+    "contractor_age",
+    "claim_free_years",
+    "coverage",
+}
+
+
+def classify_feature_family(column: str) -> str:
+    if column.startswith("fe_"):
+        return "engineered_core"
+    if column.startswith("Insurer_") and column.endswith("_deductible"):
+        return "deductible_core"
+    if (
+        column.startswith("postal_code_")
+        or column.startswith("municipality")
+        or column == "province"
+    ):
+        return "geo_core"
+    if column.startswith("vehicle_"):
+        return "vehicle_core"
+    if column in {
+        "payment_frequency",
+        "contractor_age",
+        "claim_free_years",
+        "coverage",
+        "is_driver_owner",
+    }:
+        return "risk_core"
+    return "other"
+
+
+def split_feature_families(feature_columns: list[str]) -> dict[str, list[str]]:
+    families = {name: [] for name in FEATURE_FAMILY_ORDER}
+    for column in feature_columns:
+        family = classify_feature_family(column)
+        if family not in families:
+            families[family] = []
+        families[family].append(column)
+    return {name: cols for name, cols in families.items() if cols}
+
+
+def insurer_missing_feature_candidates(
+    insurer_frame: pd.DataFrame,
+    feature_columns: list[str],
+    missing_threshold: float = 0.85,
+) -> list[str]:
+    candidates: list[str] = []
+    for column in feature_columns:
+        if column not in insurer_frame.columns:
+            continue
+        if column in MANDATORY_CORE_FEATURES:
+            continue
+        missing_ratio = float(insurer_frame[column].isna().mean())
+        if missing_ratio >= missing_threshold:
+            candidates.append(column)
+    return candidates
+
 
 def load_training_frame_with_folds() -> tuple[pd.DataFrame, dict, pd.DataFrame]:
     frame, metadata, policy = locked_block1_for_validation()
@@ -202,6 +282,10 @@ def feature_variant_spec(variant_id: str = DEFAULT_FEATURE_VARIANT) -> dict:
 
 def available_feature_variants() -> list[str]:
     return FEATURE_VARIANT_ORDER.copy()
+
+
+def available_target_transform_variants() -> list[str]:
+    return sorted(TARGET_TRANSFORM_VARIANTS.keys())
 
 
 def unique_preserving_order(columns: list[str]) -> list[str]:
@@ -253,6 +337,109 @@ def insurer_deductible_column(insurer: str) -> str:
     return f"Insurer_{insurer}_deductible"
 
 
+def compute_insurer_diagnostics(
+    frame: pd.DataFrame,
+    insurers: list[str],
+    thresholds: dict | None = None,
+) -> pd.DataFrame:
+    cfg = {**INSURER_DIAGNOSTIC_DEFAULTS, **(thresholds or {})}
+    rows: list[dict] = []
+    has_coverage = "coverage" in frame.columns
+
+    for insurer in insurers:
+        target_column = insurer_target_column(insurer)
+        if target_column not in frame.columns:
+            continue
+        insurer_slice = frame.loc[frame[target_column].notna()].copy()
+        target = insurer_slice[target_column]
+        if target.empty:
+            continue
+
+        p50 = float(target.quantile(0.50))
+        p90 = float(target.quantile(0.90))
+        p95 = float(target.quantile(0.95))
+        p99 = float(target.quantile(0.99))
+        q1 = float(target.quantile(0.25))
+        q3 = float(target.quantile(0.75))
+        iqr = q3 - q1
+        outlier_threshold = q3 + float(cfg["outlier_iqr_multiplier"]) * iqr
+        outlier_share = float((target > outlier_threshold).mean()) if len(target) else np.nan
+        skew_proxy = float(p99 / p50) if p50 and p50 > 0 else np.nan
+
+        coverage_median_spread_ratio = np.nan
+        coverage_min_rows = 0
+        coverage_level_rows = 0
+        coverage_levels = 0
+        coverage_median_min = np.nan
+        coverage_median_max = np.nan
+        coverage_heterogeneity_strong = False
+        if has_coverage:
+            coverage_stats = (
+                insurer_slice.groupby("coverage")
+                .agg(
+                    n_rows=(target_column, "size"),
+                    median_target=(target_column, "median"),
+                    mae_proxy=(target_column, lambda values: float((values - values.median()).abs().mean())),
+                )
+                .reset_index()
+            )
+            if not coverage_stats.empty:
+                coverage_level_rows = int(coverage_stats["n_rows"].sum())
+                coverage_levels = int(len(coverage_stats))
+                coverage_min_rows = int(coverage_stats["n_rows"].min())
+                coverage_median_min = float(coverage_stats["median_target"].min())
+                coverage_median_max = float(coverage_stats["median_target"].max())
+                if coverage_median_min > 0:
+                    coverage_median_spread_ratio = float(coverage_median_max / coverage_median_min)
+                coverage_heterogeneity_strong = (
+                    coverage_median_spread_ratio >= float(cfg["coverage_median_spread_ratio_threshold"])
+                    if not pd.isna(coverage_median_spread_ratio)
+                    else False
+                )
+
+        log_target_candidate = (
+            (not pd.isna(skew_proxy) and skew_proxy >= float(cfg["log_ratio_threshold"]))
+            or (not pd.isna(outlier_share) and outlier_share >= float(cfg["outlier_share_threshold"]))
+        )
+        coverage_split_candidate = (
+            coverage_heterogeneity_strong and coverage_min_rows >= int(cfg["coverage_min_rows_for_split"])
+        )
+
+        rows.append(
+            {
+                "insurer": insurer,
+                "target_column": target_column,
+                "n_non_null_targets": int(len(target)),
+                "p50": p50,
+                "p90": p90,
+                "p95": p95,
+                "p99": p99,
+                "target_max": float(target.max()),
+                "target_q1": q1,
+                "target_q3": q3,
+                "target_iqr": iqr,
+                "outlier_threshold_q3_plus_3iqr": outlier_threshold,
+                "outlier_share_q3_plus_3iqr": outlier_share,
+                "skew_proxy_p99_div_p50": skew_proxy,
+                "coverage_levels": coverage_levels,
+                "coverage_level_rows": coverage_level_rows,
+                "coverage_min_rows": coverage_min_rows,
+                "coverage_median_min": coverage_median_min,
+                "coverage_median_max": coverage_median_max,
+                "coverage_median_spread_ratio": coverage_median_spread_ratio,
+                "threshold_log_ratio": float(cfg["log_ratio_threshold"]),
+                "threshold_outlier_share": float(cfg["outlier_share_threshold"]),
+                "threshold_coverage_median_spread_ratio": float(cfg["coverage_median_spread_ratio_threshold"]),
+                "threshold_coverage_min_rows": int(cfg["coverage_min_rows_for_split"]),
+                "log_target_candidate": bool(log_target_candidate),
+                "coverage_split_candidate": bool(coverage_split_candidate),
+                "single_model_fallback": bool(not coverage_split_candidate),
+            }
+        )
+
+    return pd.DataFrame(rows).sort_values("insurer").reset_index(drop=True)
+
+
 def insurer_model_spec(metadata: dict, insurer: str) -> dict:
     target_column = insurer_target_column(insurer)
     deductible_column = insurer_deductible_column(insurer)
@@ -293,11 +480,23 @@ def build_train_valid_pools(
     valid_frame: pd.DataFrame,
     feature_columns: list[str],
     target_column: str,
+    train_weights: np.ndarray | pd.Series | None = None,
+    valid_weights: np.ndarray | pd.Series | None = None,
 ) -> tuple[Pool, Pool, list[str]]:
     train_features, cat_features = _prepare_catboost_features(train_frame, feature_columns)
     valid_features, _ = _prepare_catboost_features(valid_frame, feature_columns)
-    train_pool = Pool(train_features, label=train_frame[target_column], cat_features=cat_features)
-    valid_pool = Pool(valid_features, label=valid_frame[target_column], cat_features=cat_features)
+    train_pool = Pool(
+        train_features,
+        label=train_frame[target_column],
+        cat_features=cat_features,
+        weight=train_weights,
+    )
+    valid_pool = Pool(
+        valid_features,
+        label=valid_frame[target_column],
+        cat_features=cat_features,
+        weight=valid_weights,
+    )
     return train_pool, valid_pool, cat_features
 
 
@@ -305,9 +504,15 @@ def build_training_pool(
     frame: pd.DataFrame,
     feature_columns: list[str],
     target_column: str,
+    train_weights: np.ndarray | pd.Series | None = None,
 ) -> tuple[Pool, list[str]]:
     features, cat_features = _prepare_catboost_features(frame, feature_columns)
-    train_pool = Pool(features, label=frame[target_column], cat_features=cat_features)
+    train_pool = Pool(
+        features,
+        label=frame[target_column],
+        cat_features=cat_features,
+        weight=train_weights,
+    )
     return train_pool, cat_features
 
 
@@ -356,6 +561,8 @@ def train_single_fold_model(
     target_column: str,
     params: dict | None = None,
     log_target: bool = False,
+    train_weights: np.ndarray | pd.Series | None = None,
+    valid_weights: np.ndarray | pd.Series | None = None,
 ) -> tuple[CatBoostRegressor, np.ndarray, list[str]]:
     params = {**BASELINE_PARAMS, **(params or {})}
     early_stopping = params.pop("early_stopping_rounds", 50)
@@ -371,6 +578,8 @@ def train_single_fold_model(
         valid_frame,
         feature_columns,
         target_column,
+        train_weights=train_weights,
+        valid_weights=valid_weights,
     )
     model = CatBoostRegressor(**params)
     model.fit(train_pool, eval_set=valid_pool, use_best_model=True, early_stopping_rounds=early_stopping)

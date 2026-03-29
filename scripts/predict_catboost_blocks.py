@@ -6,7 +6,9 @@ import argparse
 import json
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
+from catboost import CatBoostRegressor
 
 try:
     from eda_block1_common import ensure_output_dirs
@@ -75,6 +77,65 @@ def write_prediction_summary(summary_rows: list[dict], output_path: Path) -> Non
     output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _predict_with_transform(
+    model: CatBoostRegressor,
+    frame: pd.DataFrame,
+    feature_columns: list[str],
+    transform_variant: str,
+) -> np.ndarray:
+    pred = predict_frame_with_model(model, frame, feature_columns).to_numpy()
+    if transform_variant == "log1p":
+        pred = np.expm1(pred)
+        pred = np.clip(pred, 0, None)
+    return pred
+
+
+def _load_optional_model(path: str | None) -> CatBoostRegressor | None:
+    if not path:
+        return None
+    model = CatBoostRegressor()
+    model.load_model(path)
+    return model
+
+
+def _predict_insurer_block(
+    insurer: str,
+    frame: pd.DataFrame,
+    artifact_dir: Path,
+) -> np.ndarray:
+    model, bundle_metadata = load_model_bundle(artifact_dir, insurer)
+    segment_mode = bundle_metadata.get("segment_mode", "single")
+    transform_variant = bundle_metadata.get("transform_variant", "raw")
+    feature_columns = bundle_metadata["feature_columns"]
+    global_pred = _predict_with_transform(model, frame, feature_columns, transform_variant)
+
+    if segment_mode == "single":
+        return global_pred
+
+    coverage_models = bundle_metadata.get("coverage_models", {}) or {}
+    coverage_feature_columns = bundle_metadata.get("coverage_feature_columns", [c for c in feature_columns if c != "coverage"])
+    if "coverage" not in frame.columns:
+        return global_pred
+
+    out = global_pred.copy()
+    for cov, model_path in coverage_models.items():
+        cov_model = _load_optional_model(model_path)
+        if cov_model is None:
+            continue
+        mask = frame["coverage"].to_numpy() == cov
+        if not mask.any():
+            continue
+        cov_frame = frame.loc[mask].copy()
+        cov_pred = _predict_with_transform(
+            cov_model,
+            cov_frame,
+            coverage_feature_columns,
+            transform_variant,
+        )
+        out[mask] = cov_pred
+    return out
+
+
 def main() -> None:
     args = parse_args()
     ensure_output_dirs()
@@ -100,13 +161,11 @@ def main() -> None:
             frame = frame.copy()
         predictions = pd.DataFrame({"quote_id": frame["quote_id"].to_numpy()})
         for insurer in INSURERS:
-            model, bundle_metadata = load_model_bundle(artifact_dir, insurer)
-            feature_columns = bundle_metadata["feature_columns"]
-            predictions[f"Insurer_{insurer}_price"] = predict_frame_with_model(
-                model,
-                frame,
-                feature_columns,
-            ).to_numpy()
+            predictions[f"Insurer_{insurer}_price"] = _predict_insurer_block(
+                insurer=insurer,
+                frame=frame,
+                artifact_dir=artifact_dir,
+            )
 
         predictions = predictions[submission_columns()]
         output_path = output_dir / f"{block_name}_{args.output_prefix}.csv"
