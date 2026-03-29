@@ -13,22 +13,30 @@ try:
     from feature_engineering import (
         COVERAGE_TYPES,
         DEFAULT_TARGET_ENCODING_COLUMNS,
+        FREQUENCY_ENCODING_COLUMNS,
         add_all_engineered_features,
         add_frequency_encoding_from_train,
         add_target_encoding,
+        apply_geo_compression_state,
+        compute_geo_compression_state,
+        strip_coverage_interaction_features,
         te_columns_for_insurer,
+        te_smoothing_for_insurer,
     )
     from train_baseline_utils import (
         BASELINE_PARAMS,
+        MIN_COVERAGE_SPLIT_ROWS,
         NAMED_PARAM_PRESETS,
         PER_INSURER_OVERRIDES,
         available_feature_variants,
         baseline_feature_columns,
         build_fold_score_row,
         build_oof_rows,
+        compute_bias_correction_factors,
         feature_variant_spec,
         insurer_target_column,
         load_training_frame_with_folds,
+        log_target_for_insurer,
         summarize_fold_scores,
         train_single_fold_model,
         verify_oof_coverage,
@@ -40,22 +48,30 @@ except ModuleNotFoundError:
     from scripts.feature_engineering import (
         COVERAGE_TYPES,
         DEFAULT_TARGET_ENCODING_COLUMNS,
+        FREQUENCY_ENCODING_COLUMNS,
         add_all_engineered_features,
         add_frequency_encoding_from_train,
         add_target_encoding,
+        apply_geo_compression_state,
+        compute_geo_compression_state,
+        strip_coverage_interaction_features,
         te_columns_for_insurer,
+        te_smoothing_for_insurer,
     )
     from scripts.train_baseline_utils import (
         BASELINE_PARAMS,
+        MIN_COVERAGE_SPLIT_ROWS,
         NAMED_PARAM_PRESETS,
         PER_INSURER_OVERRIDES,
         available_feature_variants,
         baseline_feature_columns,
         build_fold_score_row,
         build_oof_rows,
+        compute_bias_correction_factors,
         feature_variant_spec,
         insurer_target_column,
         load_training_frame_with_folds,
+        log_target_for_insurer,
         summarize_fold_scores,
         train_single_fold_model,
         verify_oof_coverage,
@@ -255,6 +271,8 @@ def train_all_insurers(
         if insurer in PER_INSURER_OVERRIDES:
             print(f"  [override] insurer={insurer}: {PER_INSURER_OVERRIDES[insurer]}", flush=True)
 
+        effective_log_target = log_target_for_insurer(insurer, log_target)
+
         target_column = insurer_target_column(insurer)
         deductible_column = f"Insurer_{insurer}_deductible"
         fc_kwargs: dict = {"metadata": metadata, "insurer": insurer}
@@ -262,6 +280,9 @@ def train_all_insurers(
             fc_kwargs["variant_id"] = variant_id
         fc_kwargs["frame"] = frame
         feature_columns = baseline_feature_columns(**fc_kwargs)
+        if use_train_freq_from_train:
+            freq_fe = [f"fe_{c}_freq" for c in FREQUENCY_ENCODING_COLUMNS]
+            feature_columns = feature_columns + [c for c in freq_fe if c not in feature_columns]
         required = ["quote_id", "fold_id", target_column] + [
             c for c in feature_columns if c in frame.columns
         ]
@@ -279,6 +300,13 @@ def train_all_insurers(
             valid_full = insurer_frame.loc[insurer_frame["fold_id"] == fold_id]
 
             if split_by_coverage:
+                if use_train_freq_from_train:
+                    train_full, valid_full = add_frequency_encoding_from_train(train_full, valid_full)
+                cov_feat_split = strip_coverage_interaction_features(
+                    [c for c in feature_columns if c != "coverage"]
+                )
+                insurer_te_smoothing = te_smoothing_for_insurer(insurer, te_smoothing)
+
                 fold_valid_parts = []
                 fold_pred_parts = []
                 fold_best_iters: list[int] = []
@@ -287,22 +315,27 @@ def train_all_insurers(
                     valid_cov = valid_full.loc[valid_full["coverage"] == cov]
                     if len(train_cov) == 0 or len(valid_cov) == 0:
                         continue
+
+                    if len(train_cov) < MIN_COVERAGE_SPLIT_ROWS:
+                        use_train = train_full
+                        use_feat = list(feature_columns)
+                        cov_label = f"cov={cov} (combined-fallback, {len(train_cov)} rows)"
+                    else:
+                        use_train = train_cov
+                        use_feat = cov_feat_split
+                        cov_label = f"cov={cov}"
+
                     if train_limit is not None:
-                        train_cov = train_cov.head(train_limit).copy()
+                        use_train = use_train.head(train_limit).copy()
                     if valid_limit is not None:
                         valid_cov = valid_cov.head(valid_limit).copy()
 
-                    if use_train_freq_from_train:
-                        train_cov, valid_cov = add_frequency_encoding_from_train(train_cov, valid_cov)
-
-                    cov_feat = [c for c in feature_columns if c != "coverage"]
-
                     vf, preds, bi = _train_one_fold(
-                        train_cov, valid_cov, cov_feat, target_column,
-                        insurer_params, te_columns, use_target_encoding, log_target,
-                        label=f"insurer={insurer} fold={fold_id} cov={cov}",
+                        use_train, valid_cov, use_feat, target_column,
+                        insurer_params, te_columns, use_target_encoding, effective_log_target,
+                        label=f"insurer={insurer} fold={fold_id} {cov_label}",
                         insurer=insurer,
-                        te_smoothing=te_smoothing,
+                        te_smoothing=insurer_te_smoothing,
                     )
                     fold_valid_parts.append(vf)
                     fold_pred_parts.append(preds)
@@ -323,12 +356,13 @@ def train_all_insurers(
                 if use_train_freq_from_train:
                     train_full, valid_full = add_frequency_encoding_from_train(train_full, valid_full)
 
+                insurer_te_smoothing = te_smoothing_for_insurer(insurer, te_smoothing)
                 valid_frame, predictions, agg_best_iter = _train_one_fold(
                     train_full, valid_full, feature_columns, target_column,
-                    insurer_params, te_columns, use_target_encoding, log_target,
+                    insurer_params, te_columns, use_target_encoding, effective_log_target,
                     label=f"insurer={insurer} fold={fold_id}",
                     insurer=insurer,
-                    te_smoothing=te_smoothing,
+                    te_smoothing=insurer_te_smoothing,
                 )
 
             fold_score_rows.append(
@@ -369,8 +403,12 @@ def main() -> None:
 
     if needs_fe:
         print(f"Applying feature engineering for variant={variant_id}...", flush=True)
-        fe_exclude = ["frequency_encoding"] if args.train_freq_from_train else None
+        fe_exclude = ["geo_compression"]
+        if args.train_freq_from_train:
+            fe_exclude.append("frequency_encoding")
+        geo_state = compute_geo_compression_state(frame)
         frame = add_all_engineered_features(frame, exclude_groups=fe_exclude)
+        frame = apply_geo_compression_state(frame, geo_state)
         frame = frame.copy()
 
     if args.split_mode == "random_rows":
@@ -427,6 +465,9 @@ def main() -> None:
         te_smoothing=args.te_smoothing,
     )
 
+    log_target_insurers = {ins for ins in selected_insurers if log_target_for_insurer(ins, args.log_target)}
+    bias_factors = compute_bias_correction_factors(oof_predictions, log_target_insurers)
+
     summary = summarize_fold_scores(fold_scores)
     coverage = verify_oof_coverage(
         oof_predictions,
@@ -444,6 +485,8 @@ def main() -> None:
     summary.to_csv(summary_path, index=False)
     oof_predictions.to_csv(oof_path, index=False)
     coverage_path.write_text(json.dumps(coverage, indent=2), encoding="utf-8")
+    bias_path = TABLES_DIR / f"{output_prefix}_bias_correction_factors.json"
+    bias_path.write_text(json.dumps(bias_factors, indent=2), encoding="utf-8")
     scope_lines = [
         f"- Split mode: `{args.split_mode}`",
         f"- Feature variant: `{variant_id or 'default'}`",
@@ -480,6 +523,9 @@ def main() -> None:
     print(f"Wrote {summary_path}")
     print(f"Wrote {oof_path}")
     print(f"Wrote {coverage_path}")
+    print(f"Wrote {bias_path}")
+    if any(abs(v - 1.0) > 0.001 for v in bias_factors.values()):
+        print(f"Bias correction factors (log-target Jensen): {bias_factors}")
     print(f"Wrote {report_path}")
     print(f"\n=== OVERALL POOLED MAE: {summary[summary['insurer']=='OVERALL']['mean_mae'].iloc[0]:.4f} ===")
 

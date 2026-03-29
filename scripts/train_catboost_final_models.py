@@ -12,15 +12,20 @@ try:
     from eda_block1_common import REPORTS_DIR, TABLES_DIR, ensure_output_dirs
     from feature_engineering import (
         COVERAGE_TYPES,
-        DEFAULT_TARGET_ENCODING_COLUMNS,
         add_all_engineered_features,
         apply_frequency_encoding_state,
+        apply_geo_compression_state,
         apply_target_encoding_state,
         compute_frequency_encoding_state,
+        compute_geo_compression_state,
         compute_target_encoding_state,
+        strip_coverage_interaction_features,
+        te_columns_for_insurer,
+        te_smoothing_for_insurer,
     )
     from train_baseline_utils import (
         BASELINE_PARAMS,
+        MIN_COVERAGE_SPLIT_ROWS,
         NAMED_PARAM_PRESETS,
         artifact_dir_for_prefix,
         baseline_feature_columns,
@@ -28,6 +33,7 @@ try:
         feature_variant_spec,
         insurer_target_column,
         load_final_training_frame,
+        log_target_for_insurer,
         params_for_insurer,
         save_model_bundle,
         train_catboost_on_frame,
@@ -37,15 +43,20 @@ except ModuleNotFoundError:
     from scripts.eda_block1_common import REPORTS_DIR, TABLES_DIR, ensure_output_dirs
     from scripts.feature_engineering import (
         COVERAGE_TYPES,
-        DEFAULT_TARGET_ENCODING_COLUMNS,
         add_all_engineered_features,
         apply_frequency_encoding_state,
+        apply_geo_compression_state,
         apply_target_encoding_state,
         compute_frequency_encoding_state,
+        compute_geo_compression_state,
         compute_target_encoding_state,
+        strip_coverage_interaction_features,
+        te_columns_for_insurer,
+        te_smoothing_for_insurer,
     )
     from scripts.train_baseline_utils import (
         BASELINE_PARAMS,
+        MIN_COVERAGE_SPLIT_ROWS,
         NAMED_PARAM_PRESETS,
         artifact_dir_for_prefix,
         baseline_feature_columns,
@@ -53,6 +64,7 @@ except ModuleNotFoundError:
         feature_variant_spec,
         insurer_target_column,
         load_final_training_frame,
+        log_target_for_insurer,
         params_for_insurer,
         save_model_bundle,
         train_catboost_on_frame,
@@ -104,6 +116,11 @@ def parse_args() -> argparse.Namespace:
         "--train-freq-from-train",
         action="store_true",
         help="Frequency fe_*_freq from full Block 1 only (matches CV --train-freq-from-train); saved for predict.",
+    )
+    parser.add_argument(
+        "--bias-correction-file",
+        default=None,
+        help="JSON with per-insurer bias correction factors from CV OOF (saved by train_catboost_baselines.py).",
     )
     return parser.parse_args()
 
@@ -309,18 +326,23 @@ def main() -> None:
         policy_path=Path(args.policy_path) if args.policy_path else None
     )
     freq_state_path = artifact_dir / "frequency_encoding_state.json"
+    geo_state_path = artifact_dir / "geo_compression_state.json"
     if needs_fe:
         print(f"Applying feature engineering for variant={variant_id}...", flush=True)
+        geo_state = compute_geo_compression_state(frame)
+        geo_state_path.write_text(json.dumps(geo_state), encoding="utf-8")
+        exclude = ["frequency_encoding", "geo_compression"]
         if args.train_freq_from_train:
-            # Denominator = full Block 1 before per-insurer / train_limit slices (matches CV train-fold definition).
             freq_state = compute_frequency_encoding_state(frame)
-            frame = add_all_engineered_features(frame, exclude_groups=["frequency_encoding"])
+            frame = add_all_engineered_features(frame, exclude_groups=exclude)
             frame = apply_frequency_encoding_state(frame, freq_state)
             freq_state_path.write_text(json.dumps(freq_state), encoding="utf-8")
         else:
-            frame = add_all_engineered_features(frame)
+            exclude = ["geo_compression"]
+            frame = add_all_engineered_features(frame, exclude_groups=exclude)
             if freq_state_path.exists():
                 freq_state_path.unlink()
+        frame = apply_geo_compression_state(frame, geo_state)
         frame = frame.copy()
 
     if args.early_stopping_fold is not None:
@@ -334,25 +356,51 @@ def main() -> None:
     artifact_policy_path = artifact_dir / "preprocessing_column_policy.csv"
     policy.to_csv(artifact_policy_path, index=False)
 
-    te_columns = list(DEFAULT_TARGET_ENCODING_COLUMNS)
+    bias_corrections: dict[str, float] = {}
+    if args.bias_correction_file:
+        bc_path = Path(args.bias_correction_file)
+        if bc_path.exists():
+            bias_corrections = json.loads(bc_path.read_text(encoding="utf-8"))
+            print(f"Loaded bias correction factors: {bias_corrections}", flush=True)
+
     summary_rows: list[dict] = []
 
     if args.split_by_coverage:
         for insurer in selected_insurers:
+            te_columns = list(te_columns_for_insurer(insurer))
             insurer_params = params_for_insurer(params, insurer)
+            effective_log_target = log_target_for_insurer(insurer, args.log_target)
             target_column = insurer_target_column(insurer)
+            insurer_te_smoothing = te_smoothing_for_insurer(insurer, args.te_smoothing)
+            bias_factor = bias_corrections.get(insurer, 1.0)
             for coverage in COVERAGE_TYPES:
                 mask = frame[target_column].notna() & (frame["coverage"] == coverage)
-                work = frame.loc[mask].copy()
-                if args.train_limit is not None:
-                    work = work.head(args.train_limit).copy()
-                if len(work) == 0:
+                slice_row_count = int(mask.sum())
+                if slice_row_count == 0:
                     print(f"Skip insurer={insurer} coverage={coverage} (no rows)", flush=True)
                     continue
 
-                feature_columns = _feature_columns_for_insurer(
-                    metadata, insurer, resolved_variant, frame, drop_coverage=True
-                )
+                if slice_row_count < MIN_COVERAGE_SPLIT_ROWS:
+                    print(
+                        f"  [fallback] insurer={insurer} coverage={coverage} "
+                        f"only {slice_row_count} rows < {MIN_COVERAGE_SPLIT_ROWS}; using combined model",
+                        flush=True,
+                    )
+                    work = frame.loc[frame[target_column].notna()].copy()
+                    feature_columns = _feature_columns_for_insurer(
+                        metadata, insurer, resolved_variant, frame, drop_coverage=False
+                    )
+                else:
+                    work = frame.loc[mask].copy()
+                    feature_columns = strip_coverage_interaction_features(
+                        _feature_columns_for_insurer(
+                            metadata, insurer, resolved_variant, frame, drop_coverage=True
+                        )
+                    )
+
+                if args.train_limit is not None:
+                    work = work.head(args.train_limit).copy()
+
                 print(
                     f"Training insurer={insurer} coverage={coverage} rows={len(work)} features={len(feature_columns)}",
                     flush=True,
@@ -362,9 +410,9 @@ def main() -> None:
                     feature_columns,
                     target_column,
                     insurer_params,
-                    args.log_target,
+                    effective_log_target,
                     args.target_encoding,
-                    args.te_smoothing,
+                    insurer_te_smoothing,
                     te_columns,
                     args.early_stopping_fold,
                 )
@@ -392,9 +440,10 @@ def main() -> None:
                     "n_training_rows": int(len(work)),
                     "n_feature_columns": int(len(model_fc)),
                     "n_categorical_features": int(len(cat_features)),
-                    "log_target": args.log_target,
+                    "log_target": effective_log_target,
                     "target_encoding_state": te_state,
                     "uses_target_encoding": bool(te_state),
+                    "bias_correction_factor": bias_factor,
                     **{k: v for k, v in fit_extra.items() if k not in ("log_target", "refit")},
                 }
                 artifact_paths = save_model_bundle(
@@ -414,8 +463,12 @@ def main() -> None:
                 )
     else:
         for insurer in selected_insurers:
+            te_columns = list(te_columns_for_insurer(insurer))
             insurer_params = params_for_insurer(params, insurer)
+            effective_log_target = log_target_for_insurer(insurer, args.log_target)
             target_column = insurer_target_column(insurer)
+            insurer_te_smoothing = te_smoothing_for_insurer(insurer, args.te_smoothing)
+            bias_factor = bias_corrections.get(insurer, 1.0)
             deductible_column = f"Insurer_{insurer}_deductible"
             feature_columns = _feature_columns_for_insurer(
                 metadata, insurer, resolved_variant, frame, drop_coverage=False
@@ -435,9 +488,9 @@ def main() -> None:
                     feature_columns,
                     target_column,
                     insurer_params,
-                    args.log_target,
+                    effective_log_target,
                     args.target_encoding,
-                    args.te_smoothing,
+                    insurer_te_smoothing,
                     te_columns,
                     args.early_stopping_fold,
                 )
@@ -464,9 +517,10 @@ def main() -> None:
                     "n_training_rows": int(len(work)),
                     "n_feature_columns": int(len(model_fc)),
                     "n_categorical_features": int(len(cat_features)),
-                    "log_target": args.log_target,
+                    "log_target": effective_log_target,
                     "target_encoding_state": te_state,
                     "uses_target_encoding": bool(te_state),
+                    "bias_correction_factor": bias_factor,
                     **{k: v for k, v in fit_extra.items() if k not in ("log_target", "refit")},
                 }
             else:
@@ -478,7 +532,7 @@ def main() -> None:
                     params=params,
                     train_limit=args.train_limit,
                     variant_id=resolved_variant,
-                    log_target=args.log_target,
+                    log_target=effective_log_target,
                     eval_frame=None,
                     refit_with_best_iteration=True,
                     drop_coverage_from_features=False,
@@ -500,9 +554,10 @@ def main() -> None:
                     "normalized_yes_no_columns": metadata["normalized_yes_no_columns"],
                     "date_columns": metadata["date_columns"],
                     **training_info,
-                    "log_target": args.log_target,
+                    "log_target": effective_log_target,
                     "target_encoding_state": None,
                     "uses_target_encoding": False,
+                    "bias_correction_factor": bias_factor,
                 }
             artifact_paths = save_model_bundle(model, artifact_dir, insurer, bundle_metadata)
             summary_rows.append(
@@ -538,6 +593,7 @@ def main() -> None:
         "frequency_encoding_state_file": "frequency_encoding_state.json"
         if (args.train_freq_from_train and needs_fe)
         else None,
+        "geo_compression_state_file": "geo_compression_state.json" if needs_fe else None,
     }
     run_metadata_path = artifact_dir / "run_metadata.json"
     run_metadata_path.write_text(json.dumps(run_metadata, indent=2), encoding="utf-8")

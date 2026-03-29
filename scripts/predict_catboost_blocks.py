@@ -15,6 +15,7 @@ try:
         COVERAGE_TYPES,
         add_all_engineered_features,
         apply_frequency_encoding_state,
+        apply_geo_compression_state,
         apply_target_encoding_state,
     )
     from train_baseline_utils import (
@@ -30,6 +31,7 @@ except ModuleNotFoundError:
         COVERAGE_TYPES,
         add_all_engineered_features,
         apply_frequency_encoding_state,
+        apply_geo_compression_state,
         apply_target_encoding_state,
     )
     from scripts.train_baseline_utils import (
@@ -109,6 +111,9 @@ def predict_insurer_column_split_coverage(
         feature_columns = bundle_metadata["feature_columns"]
         lt = bundle_metadata.get("log_target", default_log_target)
         preds = predict_frame_with_model(model, sub, feature_columns, log_target=lt).to_numpy()
+        bias = bundle_metadata.get("bias_correction_factor", 1.0)
+        if bias != 1.0:
+            preds = preds * bias
         pred_col[mask.to_numpy()] = preds
 
     if np.isnan(pred_col).any():
@@ -123,6 +128,9 @@ def predict_insurer_column_split_coverage(
             fill = predict_frame_with_model(
                 model, sub, bundle_metadata["feature_columns"], log_target=lt
             ).to_numpy()
+            bias = bundle_metadata.get("bias_correction_factor", 1.0)
+            if bias != 1.0:
+                fill = fill * bias
             nan_m = np.isnan(pred_col)
             pred_col[nan_m] = fill[nan_m]
 
@@ -144,6 +152,7 @@ def main() -> None:
     split_by_coverage = False
     default_log_target = False
     freq_state: dict | None = None
+    geo_state: dict | None = None
     if run_metadata_path.exists():
         run_meta = json.loads(run_metadata_path.read_text(encoding="utf-8"))
         needs_fe = run_meta.get("uses_engineered", False)
@@ -159,17 +168,27 @@ def main() -> None:
                     f"Warning: train_freq_from_train in run_metadata but missing {fp}; using global frequency encoding.",
                     flush=True,
                 )
+        if needs_fe:
+            rel_geo = run_meta.get("geo_compression_state_file") or "geo_compression_state.json"
+            fp_geo = artifact_dir / rel_geo
+            if fp_geo.exists():
+                geo_state = json.loads(fp_geo.read_text(encoding="utf-8"))
 
     summary_rows: list[dict] = []
     for block_name in blocks:
         frame, _, _, resolved_policy_path = load_locked_block(block_name, policy_path=policy_path)
         if needs_fe:
             print(f"Applying feature engineering to {block_name}...", flush=True)
+            exclude = []
             if freq_state is not None:
-                frame = add_all_engineered_features(frame, exclude_groups=["frequency_encoding"])
+                exclude.append("frequency_encoding")
+            if geo_state is not None:
+                exclude.append("geo_compression")
+            frame = add_all_engineered_features(frame, exclude_groups=exclude or None)
+            if freq_state is not None:
                 frame = apply_frequency_encoding_state(frame, freq_state)
-            else:
-                frame = add_all_engineered_features(frame)
+            if geo_state is not None:
+                frame = apply_geo_compression_state(frame, geo_state)
             frame = frame.copy()
         predictions = pd.DataFrame({"quote_id": frame["quote_id"].to_numpy()})
         for insurer in INSURERS:
@@ -184,9 +203,13 @@ def main() -> None:
                     sub = apply_target_encoding_state(sub, bundle_metadata["target_encoding_state"])
                 feature_columns = bundle_metadata["feature_columns"]
                 lt = bundle_metadata.get("log_target", default_log_target)
-                predictions[f"Insurer_{insurer}_price"] = predict_frame_with_model(
+                preds = predict_frame_with_model(
                     model, sub, feature_columns, log_target=lt
                 ).to_numpy()
+                bias = bundle_metadata.get("bias_correction_factor", 1.0)
+                if bias != 1.0:
+                    preds = preds * bias
+                predictions[f"Insurer_{insurer}_price"] = preds
 
         predictions = predictions[submission_columns()]
         output_path = output_dir / f"{block_name}_{args.output_prefix}.csv"

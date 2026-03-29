@@ -52,10 +52,26 @@ TUNED_PARAMS = {
 # Per-insurer CatBoost overrides (depth, learning_rate, l2_leaf_reg, min_data_in_leaf, …).
 # Used via params_for_insurer in CV, final training, and train_single_fold_model.
 PER_INSURER_OVERRIDES: dict[str, dict] = {
-    "E": {"depth": 10, "learning_rate": 0.02, "l2_leaf_reg": 1},
-    "I": {"depth": 10, "learning_rate": 0.02, "l2_leaf_reg": 1},
-    "K": {"depth": 10, "learning_rate": 0.02, "l2_leaf_reg": 1, "min_data_in_leaf": 5},
+    "E": {"depth": 10, "learning_rate": 0.02, "l2_leaf_reg": 3, "min_data_in_leaf": 15},
+    "H": {"depth": 8, "learning_rate": 0.02, "l2_leaf_reg": 5, "min_data_in_leaf": 25, "random_strength": 2},
+    "I": {"depth": 10, "learning_rate": 0.02, "l2_leaf_reg": 3, "min_data_in_leaf": 10},
+    "K": {"depth": 10, "learning_rate": 0.02, "l2_leaf_reg": 3, "min_data_in_leaf": 15},
 }
+
+# Per-insurer log-target overrides.  When non-empty, these take precedence
+# over the global --log-target flag for the listed insurers.  Insurers not
+# listed fall back to the CLI flag value.
+PER_INSURER_LOG_TARGET: dict[str, bool] = {
+    "E": True,
+    "H": True,
+    "I": True,   # Ablation candidate: I has 9.2% tail density; test with False for MAE improvement
+    "K": True,
+}
+
+
+def log_target_for_insurer(insurer: str, global_log_target: bool) -> bool:
+    """Resolve effective log_target for *insurer*: per-insurer override wins, else global."""
+    return PER_INSURER_LOG_TARGET.get(insurer, global_log_target)
 
 
 def params_for_insurer(base_params: dict, insurer: str) -> dict:
@@ -76,6 +92,8 @@ DEFAULT_POLICY_PATH = TABLES_DIR / "preprocessing_column_policy.csv"
 DEFAULT_FINAL_MODEL_ROOT = ROOT_DIR / "artifacts" / "models"
 DEFAULT_SUBMISSIONS_DIR = ROOT_DIR / "submissions"
 ALL_DEDUCTIBLE_COLUMNS = [f"Insurer_{letter}_deductible" for letter in "ABCDEFGHIJK"]
+
+MIN_COVERAGE_SPLIT_ROWS = 15000
 
 DEFAULT_FEATURE_VARIANT = "raw_derived_deductible_with_sparse"
 CURRENT_DEFAULT_VARIANT = DEFAULT_FEATURE_VARIANT
@@ -537,6 +555,30 @@ def predict_frame_with_model(
         predictions = np.expm1(predictions)
         predictions = np.clip(predictions, 0, None)
     return pd.Series(predictions, index=frame.index)
+
+
+def compute_bias_correction_factors(
+    oof_predictions: pd.DataFrame,
+    log_target_insurers: set[str] | None = None,
+) -> dict[str, float]:
+    """
+    Multiplicative bias correction from OOF predictions (Jensen's inequality
+    for log1p/expm1).  Factor = mean(y_true) / mean(y_pred); values > 1.0
+    indicate predictions are systematically low.
+    """
+    if log_target_insurers is None:
+        log_target_insurers = set(PER_INSURER_LOG_TARGET.keys())
+    factors: dict[str, float] = {}
+    for insurer, group in oof_predictions.groupby("insurer"):
+        if insurer not in log_target_insurers:
+            factors[str(insurer)] = 1.0
+            continue
+        valid = group.dropna(subset=["y_true", "y_pred"])
+        if len(valid) == 0 or valid["y_pred"].mean() <= 0:
+            factors[str(insurer)] = 1.0
+            continue
+        factors[str(insurer)] = float(valid["y_true"].mean() / valid["y_pred"].mean())
+    return factors
 
 
 def artifact_dir_for_prefix(output_prefix: str) -> Path:

@@ -21,7 +21,16 @@ REPORTS_DIR = ROOT_DIR / "reports"
 FIGURES_DIR = REPORTS_DIR / "figures"
 TABLES_DIR = REPORTS_DIR / "tables"
 IDENTIFIER_COLUMNS = ["quote_id"]
-EXPLICIT_DROP_COLUMNS = {"vehicle_number_plate"}
+EXPLICIT_DROP_COLUMNS = {
+    "vehicle_number_plate",
+    "postal_code_houses_built_before_1945_ratio",
+    "postal_code_houses_built_45_to_65_ratio",
+    "postal_code_houses_built_65_to_75_ratio",
+    "postal_code_houses_built_75_to_85_ratio",
+    "postal_code_houses_built_85_to_95_ratio",
+    "postal_code_houses_built_95_to_05_ratio",
+    "postal_code_houses_built_05_to_15_ratio",
+}
 DROP_MISSING_THRESHOLD = 0.90
 REVIEW_MISSING_THRESHOLD = 0.80
 BASELINE_DERIVED_COLUMNS = [
@@ -108,23 +117,12 @@ def normalize_yes_no_columns(frame: pd.DataFrame) -> tuple[pd.DataFrame, list[st
     return frame, normalized_columns
 
 
-def make_reference_timestamp(frame: pd.DataFrame) -> pd.Timestamp:
-    candidate_columns = [
-        "vehicle_last_registration_date",
-        "vehicle_inspection_report_date",
-        "vehicle_first_registration_date",
-    ]
-    timestamps = []
-    for column in candidate_columns:
-        if column in frame.columns:
-            timestamps.append(frame[column].dropna())
+FIXED_REFERENCE_DATE = pd.Timestamp("2026-01-01")
 
-    if timestamps:
-        combined = pd.concat(timestamps, axis=0)
-        if not combined.empty:
-            return combined.max().normalize()
 
-    return pd.Timestamp("2025-12-31")
+def make_reference_timestamp(frame: pd.DataFrame) -> pd.Timestamp:  # noqa: ARG001
+    """Fixed reference date so derived ages are identical across blocks."""
+    return FIXED_REFERENCE_DATE
 
 
 def years_between(later: pd.Series, earlier: pd.Series) -> pd.Series:
@@ -137,6 +135,9 @@ def add_derived_columns(
     include_segment_bins: bool = True,
 ) -> tuple[pd.DataFrame, pd.Timestamp]:
     reference_date = make_reference_timestamp(frame)
+
+    if "claim_free_years" in frame.columns:
+        frame["claim_free_years"] = frame["claim_free_years"].clip(-3, 50)
 
     if "contractor_birthdate" in frame.columns:
         frame["contractor_age"] = years_between(

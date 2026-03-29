@@ -65,7 +65,7 @@ Default when no variant is set: `raw_derived_deductible_with_sparse`.
 
 **`add_all_engineered_features(frame, exclude_groups=None)`** runs registered groups in order (see `FEATURE_GROUPS`), including for example:
 
-- Cross-insurer deductible stats, deductible ratios/ranks, interactions, risk/vehicle/geo-style groups, nonlinear transforms, **`hard_insurer_deductible_interactions`** (E/I/K deductibles × coverage / claim-free years / age), **global** `frequency_encoding` (`fe_*_freq` for model, maker, municipality, postal_code).
+- Cross-insurer deductible stats, deductible ratios/ranks, interactions, risk/vehicle/geo-style groups, nonlinear transforms, **`hard_insurer_targets`** (risk-tier / young-driver / geo features + **`fe_value_x_cov_risk`** vehicle-value × coverage interaction), **`hard_insurer_deductible_interactions`** (E/**H**/I/K deductibles × coverage / claim-free years / age / vehicle value, plus **`fe_ded_{letter}_available`** deductible-presence indicators), **global** `frequency_encoding` (`fe_*_freq` for model, maker, municipality, postal_code).
 
 **Target encoding (not a registered group):**
 
@@ -79,9 +79,9 @@ Default when no variant is set: `raw_derived_deductible_with_sparse`.
 - **Final train:** With **`--train-freq-from-train`**, **`compute_frequency_encoding_state`** on **full Block 1** (before per-insurer/`--train-limit` slices), then engineered features **without** global frequency, then **`apply_frequency_encoding_state`**. Writes **`artifacts/models/<prefix>/frequency_encoding_state.json`** and sets **`train_freq_from_train`** (+ optional **`frequency_encoding_state_file`**) in **`run_metadata.json`**.
 - **Predict:** If **`run_metadata.json`** has **`train_freq_from_train`** and the state file exists, applies the same state; otherwise **global** frequency on the prediction frame (legacy bundles).
 
-**Per-insurer TE column sets (optional):** **`PER_INSURER_TE_COLUMNS`** maps insurer letter → tuple of column names; **`te_columns_for_insurer(insurer)`** returns that tuple or **`DEFAULT_TARGET_ENCODING_COLUMNS`**. Wired in **`train_catboost_baselines.py`** (empty dict = everyone uses defaults).
+**Per-insurer TE column sets:** **`PER_INSURER_TE_COLUMNS`** maps insurer letter → tuple of column names; **`te_columns_for_insurer(insurer)`** returns that tuple or **`DEFAULT_TARGET_ENCODING_COLUMNS`**. Wired in **`train_catboost_baselines.py`** and **`train_catboost_final_models.py`**. **Current active entries:** **E** adds **`province`** to the defaults; **H** adds **`province`** and **`postal_code_urban_category`** (5-value coarse geo, safe for ~113 k rows); **I** and **K** both add **`province`** and **`vehicle_fuel_type`**. Set dict to `{}` to revert all insurers to defaults.
 
-**Helpers:** `COVERAGE_TYPES`, `FREQUENCY_ENCODING_COLUMNS`, `params_for_insurer` (see below).
+**Helpers:** `COVERAGE_TYPES`, `FREQUENCY_ENCODING_COLUMNS`, `params_for_insurer`, `log_target_for_insurer` (see below).
 
 **Global statistics before CV folds (read carefully):** In **`train_catboost_baselines.py`**, **`add_all_engineered_features`** runs on the **full** training frame **before** the insurer × fold loop. Any group that uses **whole-frame** stats therefore sees validation-fold rows. Examples: **`frequency_encoding`** (unless you use **`--train-freq-from-train`**), and **`geo_compression`** (normalization uses full-column mean/std). Row-only features (e.g. cross-insurer deductible stats on a single row) do not add this effect. Treat grouped-CV MAE as **slightly optimistic** relative to a strictly fold-isolated FE pipeline unless you refactor those groups.
 
@@ -93,7 +93,8 @@ Default when no variant is set: `raw_derived_deductible_with_sparse`.
 |-------|------|
 | **`BASELINE_PARAMS` / `TUNED_PARAMS`** | Loss MAE; tuned preset uses more iterations, depth, early stopping rounds (meaningful when an eval set is used). |
 | **`NAMED_PARAM_PRESETS`** | `baseline`, `tuned`. |
-| **`PER_INSURER_OVERRIDES`** | Insurer letter → CatBoost param overrides (e.g. `depth`, `learning_rate`, `l2_leaf_reg`, `min_data_in_leaf`). Merged via **`params_for_insurer`** in **`train_single_fold_model`** (CV), **`train_full_insurer_model`**, and **`train_catboost_final_models.py`**. **Current defaults:** **E** and **I** use deeper trees + lower LR; **K** adds **`min_data_in_leaf`**. Edit the dict in code to tune; `{}` disables all overrides. |
+| **`PER_INSURER_OVERRIDES`** | Insurer letter → CatBoost param overrides (e.g. `depth`, `learning_rate`, `l2_leaf_reg`, `min_data_in_leaf`). Merged via **`params_for_insurer`** in **`train_single_fold_model`** (CV), **`train_full_insurer_model`**, and **`train_catboost_final_models.py`**. **Current entries:** **E**: `depth=10, lr=0.02, l2=3, min_data_in_leaf=15`; **H**: `depth=8, lr=0.02, l2=5, min_data_in_leaf=10` (shallower + stronger reg for ~113 k-row sparse insurer); **I**: `depth=10, lr=0.02, l2=3, min_data_in_leaf=10`; **K**: `depth=10, lr=0.02, l2=3, min_data_in_leaf=15`. Edit the dict in code to tune; `{}` disables all overrides. |
+| **`PER_INSURER_LOG_TARGET`** | Insurer letter → `bool`. Overrides the global **`--log-target`** CLI flag for listed insurers; unlisted insurers fall back to the flag. Resolved via **`log_target_for_insurer(insurer, global_flag)`**, called in both **`train_catboost_baselines.py`** and **`train_catboost_final_models.py`**. **Current defaults:** **E: True**, **H: True**, **I: True**, **K: True** — log-target for all hard insurers (I has the highest tail density at 9.2 %; H benefits from reduced tail sensitivity on sparse data). Other insurers fall back to the `--log-target` CLI flag. Predict reads `log_target` from each bundle's JSON — no predict-side changes needed. |
 | **`train_single_fold_model`** | One CV fold; optional **`log_target`**; **`insurer`** triggers per-insurer param merge. |
 | **`train_catboost_on_frame`** | Final-style fit; optional eval + refit with best iteration. |
 | **`train_full_insurer_model`** | Legacy single-model-per-insurer path on a frame (used in final script when neither TE nor early-stopping-fold path applies). |
@@ -134,7 +135,7 @@ Default when no variant is set: `raw_derived_deductible_with_sparse`.
 | `--te-smoothing` | TE smoothing for **`add_target_encoding`** (default **20**). |
 | `--train-freq-from-train` | Train-fold-only frequency (excludes global frequency group when loading FE). |
 | `--split-by-coverage` | Separate model per insurer × coverage; `coverage` dropped from features in each slice. |
-| `--log-target` | log1p train / expm1 predict on validation predictions. |
+| `--log-target` | log1p train / expm1 predict on validation predictions. Acts as the **global default**; per-insurer overrides in **`PER_INSURER_LOG_TARGET`** take precedence when non-empty (resolved via **`log_target_for_insurer`**). |
 | `--train-limit` / `--valid-limit` | Caps per slice/fold (smoke). |
 | `--folds` | e.g. `0` or `all`. |
 | `--iterations` | CatBoost iterations override. |
@@ -154,7 +155,7 @@ Mirrors strong CV settings when flags match.
 | `--feature-variant`, `--params-preset`, `--iterations` | Same idea as CV. |
 | `--split-by-coverage` | Up to 33 bundles. |
 | `--target-encoding` | TE on each training slice; state in bundle JSON; **`fe_*_te`** included in bundle **`feature_columns`** via **`_feature_columns_plus_te`**. |
-| `--log-target` | Stored in bundles + `run_metadata.json`. |
+| `--log-target` | Global default stored in `run_metadata.json`; **per-bundle** `log_target` is resolved via **`log_target_for_insurer`** and saved in each bundle JSON (predict reads it from there). |
 | `--train-freq-from-train` | Block-1 frequency state file + metadata (see above). |
 | `--early-stopping-fold K` | Requires fold CSV merged onto frame; holdout fold for early stopping then refit. |
 | `--train-limit` | Smoke cap **per insurer×coverage** slice (does not change frequency denominator when train-freq is on). |
@@ -169,7 +170,7 @@ Writes **`run_metadata.json`**, **`preprocessing_column_policy.csv`** in the art
 ## Inference — `scripts/predict_catboost_blocks.py`
 
 - **`--output-prefix`** resolves **`artifacts/models/<prefix>/`** via **`artifact_dir_for_prefix`**, or pass **`--artifact-dir`** explicitly.
-- Reads **`run_metadata.json`** when present for `uses_engineered`, `split_by_coverage`, `log_target`, **`train_freq_from_train`**, and frequency state file path.  
+- Reads **`run_metadata.json`** when present for `uses_engineered`, `split_by_coverage`, `log_target` (global default), **`train_freq_from_train`**, and frequency state file path. **Per-bundle** `log_target` is read from each bundle's JSON and takes precedence over the global default — this is how per-insurer log target works without predict-side changes.  
   **Important:** If **`split_by_coverage`** is **true** in training but **`run_metadata.json`** is missing, predict defaults to the **11-model** layout and looks for **`insurer_A.json`** — which will **fail** for coverage-split artifacts (**`insurer_A_mtpl.json`**, etc.). Ship the **whole** artifact directory including **`run_metadata.json`**.
 - **Coverage split:** routes rows to `insurer_X_<coverage>` bundles; applies each bundle’s **`target_encoding_state`**; optional legacy `insurer_X` fallback.
 - **Output:** **`submissions/<block>_<prefix>.csv`** with **`sep=';'`** (file name = block name + underscore + **same prefix** as training / `--output-prefix`).
@@ -233,7 +234,7 @@ python3 scripts/format_submission_csv_decimals.py \
 | Engineered variant | `--feature-variant` | Same | `uses_engineered` + same FE / freq path |
 | Coverage split | `--split-by-coverage` | Same | `split_by_coverage` in **`run_metadata.json`** |
 | Target encoding | `--target-encoding` | Same | Bundle **`feature_columns`** includes **`fe_*_te`** + TE JSON |
-| Log target | `--log-target` | Same | `log_target` |
+| Log target | `--log-target` (global default) + **`PER_INSURER_LOG_TARGET`** overrides | Same resolution via **`log_target_for_insurer`** | Per-bundle `log_target` in bundle JSON (predict already reads per-bundle) |
 | Train-only frequency | `--train-freq-from-train` | `--train-freq-from-train` | State file + `train_freq_from_train` |
 | Tree budget | `--iterations` (+ CV early stopping) | `--iterations` / `--early-stopping-fold` | Baked into `.cbm` |
 | TE smoothing | **`--te-smoothing`** (default **20**) | **`--te-smoothing`** | Encoded in saved maps |
@@ -242,21 +243,21 @@ python3 scripts/format_submission_csv_decimals.py \
 
 ## Reference smoke command (team baseline)
 
-Heavy-insurer subset **E, F, I, K**, fold **0**, engineered + baseline preset + TE + coverage split + train-only frequency, with fixed row caps and iterations:
+Heavy-insurer subset **E, H, I, K**, fold **0**, engineered + tuned preset + TE + coverage split + train-only frequency, with fixed row caps and iterations:
 
 ```bash
 cd ~/ominimo-asu-fm   # repository root on your machine
 
 python3 scripts/train_catboost_baselines.py \
   --feature-variant engineered_v1_all_deductibles \
-  --params-preset baseline \
+  --params-preset tuned \
   --target-encoding \
   --split-by-coverage \
   --train-freq-from-train \
   --train-limit 20000 --valid-limit 5000 --iterations 100 \
   --folds 0 \
-  --insurers E,F,I,K \
-  --output-prefix smoke_heavy_EFik
+  --insurers E,H,I,K \
+  --output-prefix smoke_heavy_EHik
 ```
 
 Compare runs by contrasting `reports/tables/<prefix>_summary.csv` (and related tables) across different `--output-prefix` / `--insurers` choices.
@@ -296,7 +297,8 @@ Compare runs by contrasting `reports/tables/<prefix>_summary.csv` (and related t
 2. **`train_catboost_baselines.py`** writes **`best_iteration`** on each row of **`*_fold_scores.csv`** and **`mean_best_iteration`** in **`*_summary.csv`** (see Grouped CV section). Other callers of **`build_fold_score_row`** may omit iterations (NaN). Final alignment still benefits from **`--early-stopping-fold`** or choosing **`--iterations`** from CV medians.
 3. **Hosts:** Paths like **`/workspace`** vs **`~/ominimo-asu-fm`** differ by provider; **`python3 scripts/...`** must be run with cwd = actual repo root, or pass absolute script paths that exist on that machine.
 4. **Early stopping + TE in final:** When both apply, tree fitting on the holdout uses TE from train-only state; final refit uses **`st_full`** on all rows — holdout targets influence full-data TE maps for the shipped model (standard full-refit tradeoff vs strict fold purity).
-5. **`--log-target`** is **global** (CLI flag), not per-insurer via **`PER_INSURER_OVERRIDES`**; per-insurer log target would need a small code extension.
+5. **`--log-target`** is the **global default**. Per-insurer overrides are supported via **`PER_INSURER_LOG_TARGET`** in **`train_baseline_utils.py`** (resolved by **`log_target_for_insurer`**). **Current:** **E: True, H: True, I: True, K: True** — all hard insurers use log1p/expm1 regardless of the global flag. Predict reads `log_target` from each bundle's JSON, so no inference changes are needed.
+6. **H is a sparse insurer** (~113 k training rows, 79 % price missingness in block1). **`PER_INSURER_OVERRIDES`** gives H shallower trees (`depth=8`) and stronger regularisation (`l2_leaf_reg=5`, `min_data_in_leaf=10`) than E/I/K. **`hard_insurer_targets`** and **`hard_insurer_deductible_interactions`** now include H; the latter adds **`fe_ded_{letter}_available`**, **`fe_ded_{letter}_x_value`**, **`fe_ded_{letter}_x_power`**, **`fe_ded_{letter}_x_vage`**, and **`fe_ded_{letter}_x_value_x_cov`** (three-way deductible × value × coverage) for all hard insurers, plus **`fe_province_x_coverage`** (province × coverage ordinal interaction).
 
 ---
 

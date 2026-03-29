@@ -31,15 +31,49 @@ FREQUENCY_ENCODING_COLUMNS = ("vehicle_model", "vehicle_maker", "municipality", 
 
 DEFAULT_TARGET_ENCODING_COLUMNS = ("vehicle_model", "vehicle_maker", "municipality", "postal_code")
 
-# Optional per-insurer TE columns (must exist on the frame). Empty = all insurers use DEFAULT_TARGET_ENCODING_COLUMNS.
+# Per-insurer TE columns.  Empty dict = everyone uses DEFAULT_TARGET_ENCODING_COLUMNS.
+# Province (12 values) adds a coarser geo signal that is safe even for sparse
+# insurers like H (~113 k rows).  vehicle_fuel_type (7 values) helps K whose
+# pricing varies strongly by fuel.
 PER_INSURER_TE_COLUMNS: dict[str, tuple[str, ...]] = {
-    # "E": ("vehicle_model", "vehicle_maker", "municipality", "postal_code", "province"),
-    # "K": ("vehicle_model", "vehicle_maker", "municipality", "postal_code", "vehicle_fuel_type"),
+    "E": ("vehicle_model", "vehicle_maker", "municipality", "postal_code", "province", "postal_code_urban_category"),
+    "H": ("vehicle_model", "vehicle_maker", "municipality", "postal_code", "province", "postal_code_urban_category"),
+    "I": ("vehicle_model", "vehicle_maker", "municipality", "postal_code", "province", "vehicle_fuel_type"),
+    "K": ("vehicle_model", "vehicle_maker", "municipality", "postal_code", "province", "vehicle_fuel_type"),
 }
 
 
 def te_columns_for_insurer(insurer: str) -> tuple[str, ...]:
     return PER_INSURER_TE_COLUMNS.get(insurer, DEFAULT_TARGET_ENCODING_COLUMNS)
+
+
+# Per-insurer TE smoothing overrides.  H's sparse data (~113k rows) needs
+# stronger smoothing to avoid overfitting high-cardinality TE maps.
+PER_INSURER_TE_SMOOTHING: dict[str, float] = {
+    "H": 50.0,
+}
+
+
+def te_smoothing_for_insurer(insurer: str, default_smoothing: float = 20.0) -> float:
+    """Resolve effective TE smoothing for *insurer*: per-insurer override wins, else default."""
+    return PER_INSURER_TE_SMOOTHING.get(insurer, default_smoothing)
+
+
+def strip_coverage_interaction_features(feature_columns: list[str]) -> list[str]:
+    """Remove fe_ columns that are constant or linearly redundant within a single coverage slice.
+
+    Within a coverage-split model (e.g. mtpl-only), coverage_ordinal is constant,
+    so every *_x_coverage / *_x_cov interaction is either all-zero, a duplicate
+    of the base column, or a constant-scaled copy.  Stripping them avoids wasting
+    tree budget.
+    """
+    return [
+        c for c in feature_columns
+        if c != "fe_coverage_ordinal"
+        and "_x_coverage" not in c
+        and not c.endswith("_x_cov")
+        and "_x_cov_" not in c
+    ]
 
 
 def _register(name: str):
@@ -80,6 +114,10 @@ def add_cross_deductible_features(frame: pd.DataFrame) -> pd.DataFrame:
     frame["fe_quoted_insurer_count"] = ded_matrix.notna().sum(axis=1).astype("float64")
     frame["fe_deductible_nonzero_count"] = (ded_matrix > 0).sum(axis=1).astype("float64")
     frame["fe_deductible_zero_count"] = ((ded_matrix == 0) & ded_matrix.notna()).sum(axis=1).astype("float64")
+
+    for col in present:
+        letter = col.split("_")[1]
+        frame[f"fe_ded_{letter}_available"] = ded_matrix[col].notna().astype("float64")
 
     return frame
 
@@ -152,7 +190,7 @@ def add_interaction_features(frame: pd.DataFrame) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
-# Group 2b: Targeted features for hard insurers (E, I, K)
+# Group 2b: Targeted features for hard insurers (E, H, I, K)
 # ---------------------------------------------------------------------------
 
 @_register("hard_insurer_targets")
@@ -195,6 +233,10 @@ def add_hard_insurer_features(frame: pd.DataFrame) -> pd.DataFrame:
             (cfy <= 0).astype("float64") * frame["vehicle_value_new"]
         )
 
+    if "vehicle_value_new" in frame.columns and "coverage" in frame.columns:
+        cov_ord = frame["coverage"].map(COVERAGE_MAP).astype("float64")
+        extras["fe_value_x_cov_risk"] = frame["vehicle_value_new"] * cov_ord
+
     geo_cols = [c for c in frame.columns
                 if c.startswith("postal_code_") and "_within_" in c
                 and frame[c].dtype in ("float64", "int64", "Float64", "Int64")]
@@ -202,27 +244,66 @@ def add_hard_insurer_features(frame: pd.DataFrame) -> pd.DataFrame:
         extras["fe_geo_amenity_sum"] = frame[geo_cols].sum(axis=1)
         extras["fe_geo_amenity_max"] = frame[geo_cols].max(axis=1)
 
+    if "vehicle_value_new" in frame.columns:
+        log_value = np.log1p(frame["vehicle_value_new"].clip(lower=0))
+    else:
+        log_value = None
+
+    if "postal_code_urban_category" in frame.columns and log_value is not None:
+        urban = frame["postal_code_urban_category"].astype("category").cat.codes.astype("float64")
+        extras["fe_urban_x_value"] = urban * log_value
+
+    if "municipality_crimes_per_1000" in frame.columns and log_value is not None:
+        log_crime = np.log1p(frame["municipality_crimes_per_1000"].clip(lower=0))
+        extras["fe_crime_x_value"] = log_crime * log_value
+
+    if "postal_code_address_density" in frame.columns and log_value is not None:
+        log_density = np.log1p(frame["postal_code_address_density"].clip(lower=0))
+        extras["fe_density_x_value"] = log_density * log_value
+
     return frame.assign(**extras)
 
 
 # ---------------------------------------------------------------------------
-# Group 2c: Hard insurers (E, I, K) — deductible × coverage / risk interactions
+# Group 2c: Hard insurers (E, H, I, K) — deductible × coverage / risk interactions
 # ---------------------------------------------------------------------------
 
 @_register("hard_insurer_deductible_interactions")
 def add_hard_insurer_deductible_interactions(frame: pd.DataFrame) -> pd.DataFrame:
     extras: dict[str, pd.Series] = {}
-    for letter in ("E", "I", "K"):
+    cov_ord = None
+    if "coverage" in frame.columns:
+        cov_ord = frame["coverage"].map(COVERAGE_MAP).astype("float64")
+
+    log_value = None
+    if "vehicle_value_new" in frame.columns:
+        log_value = np.log1p(frame["vehicle_value_new"].clip(lower=0))
+
+    for letter in ("E", "H", "I", "K"):
         ded_col = f"Insurer_{letter}_deductible"
         if ded_col not in frame.columns:
             continue
-        if "coverage" in frame.columns:
-            cov_ord = frame["coverage"].map(COVERAGE_MAP).astype("float64")
-            extras[f"fe_ded_{letter}_x_coverage"] = frame[ded_col] * cov_ord
+        ded = frame[ded_col]
+        if cov_ord is not None:
+            extras[f"fe_ded_{letter}_x_coverage"] = ded * cov_ord
         if "claim_free_years" in frame.columns:
-            extras[f"fe_ded_{letter}_x_cfy"] = frame[ded_col] * frame["claim_free_years"]
+            extras[f"fe_ded_{letter}_x_cfy"] = ded * frame["claim_free_years"]
         if "contractor_age" in frame.columns:
-            extras[f"fe_ded_{letter}_x_age"] = frame[ded_col] * frame["contractor_age"]
+            extras[f"fe_ded_{letter}_x_age"] = ded * frame["contractor_age"]
+        if log_value is not None:
+            extras[f"fe_ded_{letter}_x_value"] = ded * log_value
+        if "vehicle_power" in frame.columns:
+            extras[f"fe_ded_{letter}_x_power"] = ded * frame["vehicle_power"]
+        vage = frame.get("vehicle_age_from_dates", frame.get("vehicle_age"))
+        if vage is not None:
+            extras[f"fe_ded_{letter}_x_vage"] = ded * vage
+        if log_value is not None and cov_ord is not None:
+            extras[f"fe_ded_{letter}_x_value_x_cov"] = ded * log_value * cov_ord
+
+    if "province" in frame.columns and cov_ord is not None:
+        prov_codes = frame["province"].astype("category").cat.codes.astype("float64")
+        extras["fe_province_x_coverage"] = prov_codes * cov_ord
+
     return frame.assign(**extras) if extras else frame
 
 
@@ -328,20 +409,38 @@ def add_profile_admin_features(frame: pd.DataFrame) -> pd.DataFrame:
         d1 = frame["vehicle_first_registration_date"]
         d2 = frame["vehicle_country_first_registration_date"]
         if pd.api.types.is_datetime64_any_dtype(d1) and pd.api.types.is_datetime64_any_dtype(d2):
-            extras["fe_days_between_first_and_country_reg"] = (d2 - d1).dt.days.astype("float64")
-
-    review_cols = [
-        c for c in frame.columns
-        if c.startswith("postal_code_houses_built_")
-    ]
-    if review_cols:
-        extras["fe_n_missing_review_columns"] = frame[review_cols].isna().sum(axis=1).astype("float64")
+            gap_days = (d2 - d1).dt.days.astype("float64")
+            extras["fe_days_between_first_and_country_reg"] = gap_days
+            extras["fe_log_reg_gap"] = np.log1p(gap_days.clip(lower=0))
 
     return frame.assign(**extras)
 
 
 # ---------------------------------------------------------------------------
-# Group 4c: Non-linear transforms for heavy-tailed insurers
+# Group 4c: Mileage and driver-owner interaction features
+# ---------------------------------------------------------------------------
+
+@_register("mileage_interactions")
+def add_mileage_interactions(frame: pd.DataFrame) -> pd.DataFrame:
+    extras: dict[str, pd.Series] = {}
+
+    mileage = frame.get("vehicle_planned_annual_mileage")
+    age = frame.get("contractor_age")
+
+    log_value = None
+    if "vehicle_value_new" in frame.columns:
+        log_value = np.log1p(frame["vehicle_value_new"].clip(lower=0))
+
+    if mileage is not None and log_value is not None:
+        extras["fe_mileage_x_value"] = mileage * log_value
+    if mileage is not None and age is not None:
+        extras["fe_mileage_x_age"] = mileage * age
+
+    return frame.assign(**extras)
+
+
+# ---------------------------------------------------------------------------
+# Group 4d: Non-linear transforms for heavy-tailed insurers
 # ---------------------------------------------------------------------------
 
 @_register("nonlinear_transforms")
@@ -384,11 +483,7 @@ def add_nonlinear_transform_features(frame: pd.DataFrame) -> pd.DataFrame:
 def add_geo_compression_features(frame: pd.DataFrame) -> pd.DataFrame:
     extras: dict[str, pd.Series] = {}
 
-    proximity_cols = [
-        c for c in frame.columns
-        if c.startswith("postal_code_") and ("_within_" in c)
-        and frame[c].dtype in ("float64", "int64", "Float64", "Int64")
-    ]
+    proximity_cols = _geo_proximity_columns(frame)
     if len(proximity_cols) >= 5:
         prox = frame[proximity_cols].copy()
         col_means = prox.mean()
@@ -397,22 +492,66 @@ def add_geo_compression_features(frame: pd.DataFrame) -> pd.DataFrame:
         prox_normed = prox_normed.fillna(0)
         extras["fe_geo_urbanization_score"] = prox_normed.mean(axis=1)
 
+    _add_geo_log_features(frame, extras)
+    return frame.assign(**extras)
+
+
+def _geo_proximity_columns(frame: pd.DataFrame) -> list[str]:
+    return [
+        c for c in frame.columns
+        if c.startswith("postal_code_") and ("_within_" in c)
+        and frame[c].dtype in ("float64", "int64", "Float64", "Int64")
+    ]
+
+
+def _add_geo_log_features(frame: pd.DataFrame, extras: dict[str, pd.Series]) -> None:
     if "municipality_crimes_per_1000" in frame.columns:
         extras["fe_log_crime_rate"] = np.log1p(
             frame["municipality_crimes_per_1000"].clip(lower=0)
         )
-
     if "postal_code_address_density" in frame.columns:
         extras["fe_log_address_density"] = np.log1p(
             frame["postal_code_address_density"].clip(lower=0)
         )
-
     if "postal_code_distance_to_border" in frame.columns:
         extras["fe_log_distance_to_border"] = np.log1p(
             frame["postal_code_distance_to_border"].clip(lower=0)
         )
 
-    return frame.assign(**extras)
+
+def compute_geo_compression_state(train_frame: pd.DataFrame) -> dict:
+    """Compute normalization constants from training data for fe_geo_urbanization_score."""
+    proximity_cols = _geo_proximity_columns(train_frame)
+    if len(proximity_cols) < 5:
+        return {"proximity_cols": [], "col_means": {}, "col_stds": {}}
+    prox = train_frame[proximity_cols]
+    col_means = prox.mean()
+    col_stds = prox.std().replace(0, 1)
+    return {
+        "proximity_cols": proximity_cols,
+        "col_means": {k: float(v) for k, v in col_means.items()},
+        "col_stds": {k: float(v) for k, v in col_stds.items()},
+    }
+
+
+def apply_geo_compression_state(frame: pd.DataFrame, state: dict) -> pd.DataFrame:
+    """Apply geo_compression using pre-computed training-data normalization constants.
+
+    Produces the same columns as add_geo_compression_features but uses saved
+    means/stds so that train and inference normalizations are identical.
+    """
+    extras: dict[str, pd.Series] = {}
+    proximity_cols = [c for c in state.get("proximity_cols", []) if c in frame.columns]
+    if len(proximity_cols) >= 5:
+        prox = frame[proximity_cols].copy()
+        means = pd.Series(state["col_means"])
+        stds = pd.Series(state["col_stds"])
+        prox_normed = (prox - means) / stds
+        prox_normed = prox_normed.fillna(0)
+        extras["fe_geo_urbanization_score"] = prox_normed.mean(axis=1)
+
+    _add_geo_log_features(frame, extras)
+    return frame.assign(**extras) if extras else frame
 
 
 # ---------------------------------------------------------------------------
