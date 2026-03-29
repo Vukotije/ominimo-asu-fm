@@ -25,6 +25,22 @@ FEATURE_GROUPS: OrderedDict[str, FeatureGroupFn] = OrderedDict()
 ALL_DEDUCTIBLE_COLUMNS = [f"Insurer_{letter}_deductible" for letter in "ABCDEFGHIJK"]
 COVERAGE_MAP = {"mtpl": 0, "limited_casco": 1, "casco": 2}
 
+COVERAGE_TYPES: tuple[str, ...] = ("mtpl", "limited_casco", "casco")
+
+FREQUENCY_ENCODING_COLUMNS = ("vehicle_model", "vehicle_maker", "municipality", "postal_code")
+
+DEFAULT_TARGET_ENCODING_COLUMNS = ("vehicle_model", "vehicle_maker", "municipality", "postal_code")
+
+# Optional per-insurer TE columns (must exist on the frame). Empty = all insurers use DEFAULT_TARGET_ENCODING_COLUMNS.
+PER_INSURER_TE_COLUMNS: dict[str, tuple[str, ...]] = {
+    # "E": ("vehicle_model", "vehicle_maker", "municipality", "postal_code", "province"),
+    # "K": ("vehicle_model", "vehicle_maker", "municipality", "postal_code", "vehicle_fuel_type"),
+}
+
+
+def te_columns_for_insurer(insurer: str) -> tuple[str, ...]:
+    return PER_INSURER_TE_COLUMNS.get(insurer, DEFAULT_TARGET_ENCODING_COLUMNS)
+
 
 def _register(name: str):
     def decorator(fn: FeatureGroupFn) -> FeatureGroupFn:
@@ -187,6 +203,27 @@ def add_hard_insurer_features(frame: pd.DataFrame) -> pd.DataFrame:
         extras["fe_geo_amenity_max"] = frame[geo_cols].max(axis=1)
 
     return frame.assign(**extras)
+
+
+# ---------------------------------------------------------------------------
+# Group 2c: Hard insurers (E, I, K) — deductible × coverage / risk interactions
+# ---------------------------------------------------------------------------
+
+@_register("hard_insurer_deductible_interactions")
+def add_hard_insurer_deductible_interactions(frame: pd.DataFrame) -> pd.DataFrame:
+    extras: dict[str, pd.Series] = {}
+    for letter in ("E", "I", "K"):
+        ded_col = f"Insurer_{letter}_deductible"
+        if ded_col not in frame.columns:
+            continue
+        if "coverage" in frame.columns:
+            cov_ord = frame["coverage"].map(COVERAGE_MAP).astype("float64")
+            extras[f"fe_ded_{letter}_x_coverage"] = frame[ded_col] * cov_ord
+        if "claim_free_years" in frame.columns:
+            extras[f"fe_ded_{letter}_x_cfy"] = frame[ded_col] * frame["claim_free_years"]
+        if "contractor_age" in frame.columns:
+            extras[f"fe_ded_{letter}_x_age"] = frame[ded_col] * frame["contractor_age"]
+    return frame.assign(**extras) if extras else frame
 
 
 # ---------------------------------------------------------------------------
@@ -388,13 +425,122 @@ def add_frequency_encoding_features(frame: pd.DataFrame) -> pd.DataFrame:
     extras: dict[str, pd.Series] = {}
     n = len(frame)
 
-    for col in ("vehicle_model", "vehicle_maker", "municipality", "postal_code"):
+    for col in FREQUENCY_ENCODING_COLUMNS:
         if col not in frame.columns:
             continue
         counts = frame[col].value_counts(dropna=False)
         extras[f"fe_{col}_freq"] = frame[col].map(counts).astype("float64") / n
 
     return frame.assign(**extras)
+
+
+def add_frequency_encoding_from_train(
+    train_frame: pd.DataFrame,
+    *other_frames: pd.DataFrame,
+) -> tuple[pd.DataFrame, ...]:
+    """
+    Frequency encoding using only train_frame counts / len(train_frame).
+    Safe for grouped CV when applied after train/valid split.
+    """
+    n = max(len(train_frame), 1)
+    count_maps: dict[str, pd.Series] = {}
+    for col in FREQUENCY_ENCODING_COLUMNS:
+        if col not in train_frame.columns:
+            continue
+        count_maps[col] = train_frame[col].value_counts(dropna=False)
+
+    def apply_maps(df: pd.DataFrame) -> pd.DataFrame:
+        out = df.copy()
+        for col, counts in count_maps.items():
+            if col not in out.columns:
+                continue
+            out[f"fe_{col}_freq"] = (
+                out[col].map(counts).fillna(0).astype("float64") / n
+            )
+        return out
+
+    train_out = apply_maps(train_frame)
+    others_out = tuple(apply_maps(f) for f in other_frames)
+    return (train_out, *others_out)
+
+
+def _te_category_key(value) -> str:
+    if pd.isna(value):
+        return "__NA__"
+    return str(value)
+
+
+def compute_frequency_encoding_state(train_frame: pd.DataFrame) -> dict:
+    """
+    JSON-serializable counts for train-only frequency encoding (Block 1 reference).
+    Matches add_frequency_encoding_from_train: denominator n = len(train_frame), unknown → 0 before divide.
+    """
+    n = max(len(train_frame), 1)
+    per_column: dict[str, dict[str, int]] = {}
+    columns: list[str] = []
+    for col in FREQUENCY_ENCODING_COLUMNS:
+        if col not in train_frame.columns:
+            continue
+        columns.append(col)
+        counts = train_frame[col].value_counts(dropna=False)
+        per_column[col] = {_te_category_key(k): int(v) for k, v in counts.items()}
+    return {"n_rows": int(n), "columns": columns, "per_column": per_column}
+
+
+def apply_frequency_encoding_state(frame: pd.DataFrame, state: dict) -> pd.DataFrame:
+    """Add fe_<col>_freq using state from compute_frequency_encoding_state (same names/scaling as add_frequency_encoding_from_train)."""
+    out = frame.copy()
+    n = max(int(state["n_rows"]), 1)
+    for col in state.get("columns", []):
+        if col not in out.columns:
+            continue
+        keymap = state.get("per_column", {}).get(col, {})
+        keys = out[col].map(_te_category_key)
+        freq_counts = keys.map(keymap).fillna(0).astype("float64")
+        out[f"fe_{col}_freq"] = freq_counts / n
+    return out
+
+
+def compute_target_encoding_state(
+    train_frame: pd.DataFrame,
+    target_column: str,
+    columns: list[str] | None = None,
+    smoothing: float = 20.0,
+) -> dict:
+    """
+    Fit smoothed target means on train_frame; returns JSON-serializable dict
+    for apply_target_encoding_state / persistence.
+    """
+    if columns is None:
+        columns = list(DEFAULT_TARGET_ENCODING_COLUMNS)
+    columns = [c for c in columns if c in train_frame.columns and target_column in train_frame.columns]
+    global_mean = float(train_frame[target_column].mean())
+    per_column: dict[str, dict[str, float]] = {}
+    for col in columns:
+        agg = train_frame.groupby(col, observed=True)[target_column].agg(["mean", "count"])
+        smooth = (agg["mean"] * agg["count"] + global_mean * smoothing) / (agg["count"] + smoothing)
+        per_column[col] = {_te_category_key(k): float(v) for k, v in smooth.items()}
+    return {
+        "smoothing": float(smoothing),
+        "target_column": target_column,
+        "global_mean": global_mean,
+        "columns": columns,
+        "per_column": per_column,
+    }
+
+
+def apply_target_encoding_state(frame: pd.DataFrame, state: dict) -> pd.DataFrame:
+    """Add fe_<col>_te columns using a state dict from compute_target_encoding_state."""
+    out = frame.copy()
+    gm = float(state["global_mean"])
+    for col in state.get("columns", []):
+        if col not in out.columns:
+            continue
+        enc_name = f"fe_{col}_te"
+        cmap = state.get("per_column", {}).get(col, {})
+        keys = out[col].map(_te_category_key)
+        out[enc_name] = keys.map(cmap).fillna(gm).astype("float64")
+    return out
 
 
 def add_target_encoding(
@@ -412,7 +558,7 @@ def add_target_encoding(
     explicitly after the train/valid split.
     """
     if columns is None:
-        columns = ["vehicle_model", "vehicle_maker", "municipality"]
+        columns = list(DEFAULT_TARGET_ENCODING_COLUMNS)
     columns = [c for c in columns if c in train_frame.columns]
 
     global_mean = train_frame[target_column].mean()
@@ -449,6 +595,9 @@ def apply_feature_groups(
     return frame
 
 
-def add_all_engineered_features(frame: pd.DataFrame) -> pd.DataFrame:
-    """Apply every registered feature group."""
-    return apply_feature_groups(frame)
+def add_all_engineered_features(
+    frame: pd.DataFrame,
+    exclude_groups: list[str] | None = None,
+) -> pd.DataFrame:
+    """Apply every registered feature group, optionally skipping some (e.g. frequency_encoding for CV)."""
+    return apply_feature_groups(frame, exclude=exclude_groups)

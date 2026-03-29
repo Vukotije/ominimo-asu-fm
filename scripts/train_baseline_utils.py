@@ -49,7 +49,23 @@ TUNED_PARAMS = {
     "allow_writing_files": False,
 }
 
-PER_INSURER_OVERRIDES: dict[str, dict] = {}
+# Per-insurer CatBoost overrides (depth, learning_rate, l2_leaf_reg, min_data_in_leaf, …).
+# Used via params_for_insurer in CV, final training, and train_single_fold_model.
+PER_INSURER_OVERRIDES: dict[str, dict] = {
+    "E": {"depth": 10, "learning_rate": 0.02, "l2_leaf_reg": 1},
+    "I": {"depth": 10, "learning_rate": 0.02, "l2_leaf_reg": 1},
+    "K": {"depth": 10, "learning_rate": 0.02, "l2_leaf_reg": 1, "min_data_in_leaf": 5},
+}
+
+
+def params_for_insurer(base_params: dict, insurer: str) -> dict:
+    """Copy preset-merged params; PER_INSURER_OVERRIDES[insurer] wins."""
+    out = dict(base_params)
+    ov = PER_INSURER_OVERRIDES.get(insurer)
+    if ov:
+        out.update(ov)
+    return out
+
 
 NAMED_PARAM_PRESETS = {
     "baseline": BASELINE_PARAMS,
@@ -356,8 +372,11 @@ def train_single_fold_model(
     target_column: str,
     params: dict | None = None,
     log_target: bool = False,
+    insurer: str | None = None,
 ) -> tuple[CatBoostRegressor, np.ndarray, list[str]]:
     params = {**BASELINE_PARAMS, **(params or {})}
+    if insurer is not None:
+        params = params_for_insurer(params, insurer)
     early_stopping = params.pop("early_stopping_rounds", 50)
 
     if log_target:
@@ -383,6 +402,69 @@ def train_single_fold_model(
     return model, predictions, cat_features
 
 
+def train_catboost_on_frame(
+    train_frame: pd.DataFrame,
+    feature_columns: list[str],
+    target_column: str,
+    params: dict | None = None,
+    log_target: bool = False,
+    eval_frame: pd.DataFrame | None = None,
+    refit_with_best_iteration: bool = True,
+) -> tuple[CatBoostRegressor, dict]:
+    """
+    Fit CatBoost on train_frame; optional eval_frame for early stopping then refit on train+eval.
+    """
+    params = {**BASELINE_PARAMS, **(params or {})}
+    params = dict(params)
+    early_stopping = int(params.pop("early_stopping_rounds", 50))
+
+    train_df = train_frame.copy()
+    if log_target:
+        train_df[target_column] = np.log1p(train_df[target_column])
+
+    eval_df: pd.DataFrame | None = None
+    if eval_frame is not None and len(eval_frame) > 0:
+        eval_df = eval_frame.copy()
+        if log_target:
+            eval_df[target_column] = np.log1p(eval_df[target_column])
+
+    fit_info: dict = {"log_target": log_target, "refit": False, "best_iteration": None}
+
+    if eval_df is not None and len(eval_df) > 0:
+        train_pool, _cat = build_training_pool(train_df, feature_columns, target_column)
+        eval_pool, _ = build_training_pool(eval_df, feature_columns, target_column)
+        model = CatBoostRegressor(**params)
+        model.fit(
+            train_pool,
+            eval_set=eval_pool,
+            use_best_model=True,
+            early_stopping_rounds=early_stopping,
+        )
+        best_iter = model.get_best_iteration()
+        fit_info["best_iteration"] = int(best_iter) if best_iter is not None else None
+        if refit_with_best_iteration and best_iter is not None and best_iter >= 0:
+            full_df = pd.concat([train_df, eval_df], ignore_index=True)
+            full_pool, _ = build_training_pool(full_df, feature_columns, target_column)
+            refit_params = dict(params)
+            max_it = int(refit_params.get("iterations", 1000))
+            refit_params["iterations"] = min(best_iter + 1, max_it)
+            model = CatBoostRegressor(**refit_params)
+            model.fit(full_pool)
+            fit_info["refit"] = True
+            fit_info["refit_iterations"] = int(refit_params["iterations"])
+        elif not refit_with_best_iteration and best_iter is not None and best_iter >= 0:
+            fit_info["refit_iterations"] = int(min(best_iter + 1, int(params.get("iterations", 1000))))
+        elif not refit_with_best_iteration:
+            fit_info["refit_iterations"] = int(params.get("iterations", 1000))
+    else:
+        train_pool, _cat = build_training_pool(train_df, feature_columns, target_column)
+        model = CatBoostRegressor(**params)
+        model.fit(train_pool)
+        fit_info["refit_iterations"] = int(params.get("iterations", 1000))
+
+    return model, fit_info
+
+
 def train_full_insurer_model(
     frame: pd.DataFrame,
     metadata: dict,
@@ -390,19 +472,46 @@ def train_full_insurer_model(
     params: dict | None = None,
     train_limit: int | None = None,
     variant_id: str = DEFAULT_FEATURE_VARIANT,
+    log_target: bool = False,
+    eval_frame: pd.DataFrame | None = None,
+    refit_with_best_iteration: bool = True,
+    drop_coverage_from_features: bool = False,
 ) -> tuple[CatBoostRegressor, dict, dict]:
     params = {**BASELINE_PARAMS, **(params or {})}
+    params = params_for_insurer(params, insurer)
     spec = insurer_model_spec(metadata, insurer)
     spec["feature_columns"] = baseline_feature_columns(metadata, insurer, variant_id=variant_id, frame=frame)
+    if drop_coverage_from_features:
+        spec["feature_columns"] = [c for c in spec["feature_columns"] if c != "coverage"]
     target_column = spec["target_column"]
     feature_columns = spec["feature_columns"]
-    training_frame = frame.loc[frame[target_column].notna(), ["quote_id", target_column, *feature_columns]].copy()
+    cols = ["quote_id", target_column, *feature_columns]
+    training_frame = frame.loc[frame[target_column].notna(), list(dict.fromkeys(c for c in cols if c in frame.columns))].copy()
     if train_limit is not None:
         training_frame = training_frame.head(train_limit).copy()
 
-    train_pool, cat_features = build_training_pool(training_frame, feature_columns, target_column)
-    model = CatBoostRegressor(**params)
-    model.fit(train_pool)
+    eval_slice: pd.DataFrame | None = None
+    if eval_frame is not None:
+        eval_slice = eval_frame.loc[
+            eval_frame[target_column].notna(),
+            list(dict.fromkeys(c for c in cols if c in eval_frame.columns)),
+        ].copy()
+
+    model, fit_info = train_catboost_on_frame(
+        training_frame,
+        feature_columns,
+        target_column,
+        params=params,
+        log_target=log_target,
+        eval_frame=eval_slice,
+        refit_with_best_iteration=refit_with_best_iteration,
+    )
+
+    _, cat_features = build_training_pool(
+        training_frame,
+        feature_columns,
+        target_column,
+    )
 
     training_info = {
         "insurer": insurer,
@@ -411,6 +520,7 @@ def train_full_insurer_model(
         "n_training_rows": int(len(training_frame)),
         "n_feature_columns": int(len(feature_columns)),
         "n_categorical_features": int(len(cat_features)),
+        **fit_info,
     }
     return model, spec, training_info
 
@@ -419,9 +529,13 @@ def predict_frame_with_model(
     model: CatBoostRegressor,
     frame: pd.DataFrame,
     feature_columns: list[str],
+    log_target: bool = False,
 ) -> pd.Series:
     inference_pool, _ = build_inference_pool(frame, feature_columns)
     predictions = model.predict(inference_pool)
+    if log_target:
+        predictions = np.expm1(predictions)
+        predictions = np.clip(predictions, 0, None)
     return pd.Series(predictions, index=frame.index)
 
 
@@ -434,21 +548,28 @@ def save_model_bundle(
     artifact_dir: Path,
     insurer: str,
     model_metadata: dict,
+    coverage: str | None = None,
 ) -> dict:
     artifact_dir.mkdir(parents=True, exist_ok=True)
-    model_path = artifact_dir / f"insurer_{insurer}.cbm"
-    metadata_path = artifact_dir / f"insurer_{insurer}.json"
+    suffix = f"_{coverage}" if coverage else ""
+    model_path = artifact_dir / f"insurer_{insurer}{suffix}.cbm"
+    metadata_path = artifact_dir / f"insurer_{insurer}{suffix}.json"
     model.save_model(str(model_path))
-    metadata_path.write_text(json.dumps(model_metadata, indent=2), encoding="utf-8")
+    metadata_path.write_text(json.dumps(model_metadata, indent=2, default=str), encoding="utf-8")
     return {
         "model_path": str(model_path),
         "metadata_path": str(metadata_path),
     }
 
 
-def load_model_bundle(artifact_dir: Path, insurer: str) -> tuple[CatBoostRegressor, dict]:
-    model_path = artifact_dir / f"insurer_{insurer}.cbm"
-    metadata_path = artifact_dir / f"insurer_{insurer}.json"
+def load_model_bundle(
+    artifact_dir: Path,
+    insurer: str,
+    coverage: str | None = None,
+) -> tuple[CatBoostRegressor, dict]:
+    suffix = f"_{coverage}" if coverage else ""
+    model_path = artifact_dir / f"insurer_{insurer}{suffix}.cbm"
+    metadata_path = artifact_dir / f"insurer_{insurer}{suffix}.json"
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
     model = CatBoostRegressor()
     model.load_model(str(model_path))
@@ -461,6 +582,7 @@ def build_fold_score_row(
     valid_frame: pd.DataFrame,
     target_column: str,
     predictions: np.ndarray,
+    best_iteration: int | None = None,
 ) -> dict:
     mae, n_scored_rows, abs_error_sum = mae_on_non_null(valid_frame[target_column], pd.Series(predictions, index=valid_frame.index))
     return {
@@ -470,6 +592,7 @@ def build_fold_score_row(
         "n_scored_rows": n_scored_rows,
         "mae": mae,
         "pooled_contribution_abs_error_sum": abs_error_sum,
+        "best_iteration": float(best_iteration) if best_iteration is not None else np.nan,
     }
 
 
@@ -497,34 +620,37 @@ def build_oof_rows(
 
 
 def summarize_fold_scores(fold_scores: pd.DataFrame) -> pd.DataFrame:
+    agg_spec: dict = {
+        "folds": ("fold_id", "nunique"),
+        "total_scored_rows": ("n_scored_rows", "sum"),
+        "mean_mae": ("mae", "mean"),
+        "std_mae": ("mae", "std"),
+        "abs_error_sum": ("pooled_contribution_abs_error_sum", "sum"),
+    }
+    if "best_iteration" in fold_scores.columns:
+        agg_spec["mean_best_iteration"] = ("best_iteration", "mean")
+
     insurer_summary = (
-        fold_scores.groupby("insurer")
-        .agg(
-            folds=("fold_id", "nunique"),
-            total_scored_rows=("n_scored_rows", "sum"),
-            mean_mae=("mae", "mean"),
-            std_mae=("mae", "std"),
-            abs_error_sum=("pooled_contribution_abs_error_sum", "sum"),
-        )
-        .reset_index()
+        fold_scores.groupby("insurer", as_index=False)
+        .agg(**agg_spec)
         .sort_values("insurer")
     )
     total_abs_error = float(fold_scores["pooled_contribution_abs_error_sum"].sum())
     total_scored_rows = int(fold_scores["n_scored_rows"].sum())
     pooled_mae = total_abs_error / total_scored_rows if total_scored_rows else np.nan
 
-    overall_row = pd.DataFrame(
-        [
-            {
-                "insurer": "OVERALL",
-                "folds": int(fold_scores["fold_id"].nunique()),
-                "total_scored_rows": total_scored_rows,
-                "mean_mae": pooled_mae,
-                "std_mae": np.nan,
-                "abs_error_sum": total_abs_error,
-            }
-        ]
-    )
+    overall_dict: dict = {
+        "insurer": "OVERALL",
+        "folds": int(fold_scores["fold_id"].nunique()),
+        "total_scored_rows": total_scored_rows,
+        "mean_mae": pooled_mae,
+        "std_mae": np.nan,
+        "abs_error_sum": total_abs_error,
+    }
+    if "best_iteration" in fold_scores.columns:
+        overall_dict["mean_best_iteration"] = float(fold_scores["best_iteration"].mean(skipna=True))
+
+    overall_row = pd.DataFrame([overall_dict])
     return pd.concat([insurer_summary, overall_row], ignore_index=True)
 
 

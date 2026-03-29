@@ -10,7 +10,14 @@ import pandas as pd
 
 try:
     from eda_block1_common import REPORTS_DIR, TABLES_DIR, ensure_output_dirs
-    from feature_engineering import add_all_engineered_features, add_target_encoding
+    from feature_engineering import (
+        COVERAGE_TYPES,
+        DEFAULT_TARGET_ENCODING_COLUMNS,
+        add_all_engineered_features,
+        add_frequency_encoding_from_train,
+        add_target_encoding,
+        te_columns_for_insurer,
+    )
     from train_baseline_utils import (
         BASELINE_PARAMS,
         NAMED_PARAM_PRESETS,
@@ -30,7 +37,14 @@ try:
     from validation_utils import DEFAULT_RANDOM_SEED
 except ModuleNotFoundError:
     from scripts.eda_block1_common import REPORTS_DIR, TABLES_DIR, ensure_output_dirs
-    from scripts.feature_engineering import add_all_engineered_features, add_target_encoding
+    from scripts.feature_engineering import (
+        COVERAGE_TYPES,
+        DEFAULT_TARGET_ENCODING_COLUMNS,
+        add_all_engineered_features,
+        add_frequency_encoding_from_train,
+        add_target_encoding,
+        te_columns_for_insurer,
+    )
     from scripts.train_baseline_utils import (
         BASELINE_PARAMS,
         NAMED_PARAM_PRESETS,
@@ -88,7 +102,13 @@ def parse_args() -> argparse.Namespace:
         "--target-encoding",
         action="store_true",
         default=False,
-        help="Apply per-fold target encoding on vehicle_model, vehicle_maker, municipality.",
+        help="Apply per-fold target encoding (vehicle_model, vehicle_maker, municipality, postal_code).",
+    )
+    parser.add_argument(
+        "--train-freq-from-train",
+        action="store_true",
+        default=False,
+        help="Compute fe_*_freq from the training fold only (omit global frequency_encoding when loading FE).",
     )
     parser.add_argument(
         "--split-by-coverage",
@@ -97,10 +117,10 @@ def parse_args() -> argparse.Namespace:
         help="Train a separate model per coverage type (mtpl, limited_casco, casco) per insurer.",
     )
     parser.add_argument(
-        "--per-insurer-overrides",
-        action="store_true",
-        default=False,
-        help="Apply per-insurer hyperparameter overrides for E, F, I, K.",
+        "--te-smoothing",
+        type=float,
+        default=20.0,
+        help="Target encoding smoothing (only with --target-encoding). Default 20.",
     )
     return parser.parse_args()
 
@@ -149,9 +169,6 @@ def default_output_prefix(
     return "catboost_baseline" if is_full_run else "catboost_smoke"
 
 
-COVERAGE_TYPES = ["mtpl", "limited_casco", "casco"]
-
-
 def _train_one_fold(
     train_frame: pd.DataFrame,
     valid_frame: pd.DataFrame,
@@ -162,12 +179,18 @@ def _train_one_fold(
     use_target_encoding: bool,
     log_target: bool,
     label: str,
-) -> tuple[pd.DataFrame, np.ndarray]:
-    """Train a single fold (or fold×coverage slice) and return valid_frame + predictions."""
+    insurer: str,
+    te_smoothing: float = 20.0,
+) -> tuple[pd.DataFrame, np.ndarray, int | None]:
+    """Train a single fold (or fold×coverage slice); return valid_frame, predictions, CatBoost best_iteration."""
     fold_feature_columns = list(feature_columns)
     if use_target_encoding:
         train_frame, valid_frame = add_target_encoding(
-            train_frame, valid_frame, target_column, columns=te_columns,
+            train_frame,
+            valid_frame,
+            target_column,
+            columns=te_columns,
+            smoothing=te_smoothing,
         )
         te_cols = [f"fe_{c}_te" for c in te_columns if c in train_frame.columns]
         fold_feature_columns = fold_feature_columns + [c for c in te_cols if c in train_frame.columns]
@@ -187,20 +210,23 @@ def _train_one_fold(
 
     actual_targets = valid_frame[target_column].values.copy()
 
-    _, predictions, _ = train_single_fold_model(
+    model, predictions, _ = train_single_fold_model(
         train_frame=train_frame,
         valid_frame=valid_frame,
         feature_columns=fold_feature_columns,
         target_column=target_column,
         params=insurer_params,
         log_target=log_target,
+        insurer=insurer,
     )
 
     if log_target:
         valid_frame = valid_frame.copy()
         valid_frame[target_column] = actual_targets
 
-    return valid_frame, predictions
+    bi = model.get_best_iteration()
+    best_iter = int(bi) if bi is not None else None
+    return valid_frame, predictions, best_iter
 
 
 def train_all_insurers(
@@ -213,22 +239,20 @@ def train_all_insurers(
     params: dict | None = None,
     variant_id: str | None = None,
     log_target: bool = False,
-    use_per_insurer_overrides: bool = False,
     use_target_encoding: bool = False,
     split_by_coverage: bool = False,
+    use_train_freq_from_train: bool = False,
+    te_smoothing: float = 20.0,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     params = {**BASELINE_PARAMS, **(params or {})}
     validation_scope_frame = frame.loc[frame["fold_id"].isin(selected_fold_ids)].copy()
-
-    te_columns = ["vehicle_model", "vehicle_maker", "municipality"]
 
     fold_score_rows: list[dict] = []
     oof_frames: list[pd.DataFrame] = []
 
     for insurer in selected_insurers:
         insurer_params = {**params}
-        if use_per_insurer_overrides and insurer in PER_INSURER_OVERRIDES:
-            insurer_params.update(PER_INSURER_OVERRIDES[insurer])
+        if insurer in PER_INSURER_OVERRIDES:
             print(f"  [override] insurer={insurer}: {PER_INSURER_OVERRIDES[insurer]}", flush=True)
 
         target_column = insurer_target_column(insurer)
@@ -248,6 +272,8 @@ def train_all_insurers(
             list(dict.fromkeys(required)),
         ].copy()
 
+        te_columns = list(te_columns_for_insurer(insurer))
+
         for fold_id in selected_fold_ids:
             train_full = insurer_frame.loc[insurer_frame["fold_id"] != fold_id]
             valid_full = insurer_frame.loc[insurer_frame["fold_id"] == fold_id]
@@ -255,6 +281,7 @@ def train_all_insurers(
             if split_by_coverage:
                 fold_valid_parts = []
                 fold_pred_parts = []
+                fold_best_iters: list[int] = []
                 for cov in COVERAGE_TYPES:
                     train_cov = train_full.loc[train_full["coverage"] == cov]
                     valid_cov = valid_full.loc[valid_full["coverage"] == cov]
@@ -265,30 +292,43 @@ def train_all_insurers(
                     if valid_limit is not None:
                         valid_cov = valid_cov.head(valid_limit).copy()
 
+                    if use_train_freq_from_train:
+                        train_cov, valid_cov = add_frequency_encoding_from_train(train_cov, valid_cov)
+
                     cov_feat = [c for c in feature_columns if c != "coverage"]
 
-                    vf, preds = _train_one_fold(
+                    vf, preds, bi = _train_one_fold(
                         train_cov, valid_cov, cov_feat, target_column,
                         insurer_params, te_columns, use_target_encoding, log_target,
                         label=f"insurer={insurer} fold={fold_id} cov={cov}",
+                        insurer=insurer,
+                        te_smoothing=te_smoothing,
                     )
                     fold_valid_parts.append(vf)
                     fold_pred_parts.append(preds)
+                    if bi is not None:
+                        fold_best_iters.append(bi)
 
                 if not fold_valid_parts:
                     continue
                 valid_frame = pd.concat(fold_valid_parts, ignore_index=True)
                 predictions = np.concatenate(fold_pred_parts)
+                agg_best_iter = int(np.median(fold_best_iters)) if fold_best_iters else None
             else:
                 if train_limit is not None:
                     train_full = train_full.head(train_limit).copy()
                 if valid_limit is not None:
                     valid_full = valid_full.head(valid_limit).copy()
 
-                valid_frame, predictions = _train_one_fold(
+                if use_train_freq_from_train:
+                    train_full, valid_full = add_frequency_encoding_from_train(train_full, valid_full)
+
+                valid_frame, predictions, agg_best_iter = _train_one_fold(
                     train_full, valid_full, feature_columns, target_column,
                     insurer_params, te_columns, use_target_encoding, log_target,
                     label=f"insurer={insurer} fold={fold_id}",
+                    insurer=insurer,
+                    te_smoothing=te_smoothing,
                 )
 
             fold_score_rows.append(
@@ -298,6 +338,7 @@ def train_all_insurers(
                     valid_frame=valid_frame,
                     target_column=target_column,
                     predictions=predictions,
+                    best_iteration=agg_best_iter,
                 )
             )
             oof_frames.append(
@@ -328,7 +369,8 @@ def main() -> None:
 
     if needs_fe:
         print(f"Applying feature engineering for variant={variant_id}...", flush=True)
-        frame = add_all_engineered_features(frame)
+        fe_exclude = ["frequency_encoding"] if args.train_freq_from_train else None
+        frame = add_all_engineered_features(frame, exclude_groups=fe_exclude)
         frame = frame.copy()
 
     if args.split_mode == "random_rows":
@@ -357,8 +399,16 @@ def main() -> None:
     if args.log_target:
         print("  [log-target] Training on log1p(price), predicting with expm1.", flush=True)
     if args.target_encoding:
-        print("  [target-encoding] Per-fold target encoding on vehicle_model, vehicle_maker, municipality.", flush=True)
-    if args.per_insurer_overrides:
+        print(
+            "  [target-encoding] Per-fold TE (default columns "
+            f"{list(DEFAULT_TARGET_ENCODING_COLUMNS)}; per-insurer overrides in "
+            "feature_engineering.PER_INSURER_TE_COLUMNS).",
+            flush=True,
+        )
+        print(f"  [te-smoothing] smoothing={args.te_smoothing}", flush=True)
+    if args.train_freq_from_train:
+        print("  [train-freq-from-train] Frequency encoding from training fold only.", flush=True)
+    if PER_INSURER_OVERRIDES:
         print(f"  [per-insurer-overrides] Active for: {list(PER_INSURER_OVERRIDES.keys())}", flush=True)
 
     fold_scores, oof_predictions, selected_frame = train_all_insurers(
@@ -371,9 +421,10 @@ def main() -> None:
         params=params,
         variant_id=variant_id,
         log_target=args.log_target,
-        use_per_insurer_overrides=args.per_insurer_overrides,
         use_target_encoding=args.target_encoding,
         split_by_coverage=args.split_by_coverage,
+        use_train_freq_from_train=args.train_freq_from_train,
+        te_smoothing=args.te_smoothing,
     )
 
     summary = summarize_fold_scores(fold_scores)
@@ -405,7 +456,9 @@ def main() -> None:
         f"- Split by coverage: `{args.split_by_coverage}`",
         f"- Log target: `{args.log_target}`",
         f"- Target encoding: `{args.target_encoding}`",
-        f"- Per-insurer overrides: `{args.per_insurer_overrides}`",
+        f"- Train freq from train fold: `{args.train_freq_from_train}`",
+        f"- Per-insurer overrides: `{list(PER_INSURER_OVERRIDES.keys()) if PER_INSURER_OVERRIDES else 'none'}`",
+        f"- TE smoothing: `{args.te_smoothing}`",
     ]
     if args.split_mode == "random_rows":
         scope_lines.append("- Warning: `random_rows` ignores profile-group leakage and is for diagnostics only.")

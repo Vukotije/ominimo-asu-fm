@@ -6,11 +6,17 @@ import argparse
 import json
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 try:
     from eda_block1_common import ensure_output_dirs
-    from feature_engineering import add_all_engineered_features
+    from feature_engineering import (
+        COVERAGE_TYPES,
+        add_all_engineered_features,
+        apply_frequency_encoding_state,
+        apply_target_encoding_state,
+    )
     from train_baseline_utils import (
         DEFAULT_SUBMISSIONS_DIR,
         artifact_dir_for_prefix,
@@ -20,7 +26,12 @@ try:
     )
 except ModuleNotFoundError:
     from scripts.eda_block1_common import ensure_output_dirs
-    from scripts.feature_engineering import add_all_engineered_features
+    from scripts.feature_engineering import (
+        COVERAGE_TYPES,
+        add_all_engineered_features,
+        apply_frequency_encoding_state,
+        apply_target_encoding_state,
+    )
     from scripts.train_baseline_utils import (
         DEFAULT_SUBMISSIONS_DIR,
         artifact_dir_for_prefix,
@@ -75,6 +86,49 @@ def write_prediction_summary(summary_rows: list[dict], output_path: Path) -> Non
     output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def predict_insurer_column_split_coverage(
+    frame: pd.DataFrame,
+    artifact_dir: Path,
+    insurer: str,
+    default_log_target: bool,
+) -> np.ndarray:
+    pred_col = np.full(len(frame), np.nan, dtype=np.float64)
+    for cov in COVERAGE_TYPES:
+        mask = frame["coverage"] == cov
+        if not mask.any():
+            continue
+        meta_path = artifact_dir / f"insurer_{insurer}_{cov}.json"
+        if not meta_path.exists():
+            continue
+        bundle_metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+        sub = frame.loc[mask].copy()
+        te_state = bundle_metadata.get("target_encoding_state")
+        if te_state:
+            sub = apply_target_encoding_state(sub, te_state)
+        model, _meta = load_model_bundle(artifact_dir, insurer, coverage=cov)
+        feature_columns = bundle_metadata["feature_columns"]
+        lt = bundle_metadata.get("log_target", default_log_target)
+        preds = predict_frame_with_model(model, sub, feature_columns, log_target=lt).to_numpy()
+        pred_col[mask.to_numpy()] = preds
+
+    if np.isnan(pred_col).any():
+        legacy_meta = artifact_dir / f"insurer_{insurer}.json"
+        if legacy_meta.exists():
+            bundle_metadata = json.loads(legacy_meta.read_text(encoding="utf-8"))
+            sub = frame.copy()
+            if bundle_metadata.get("target_encoding_state"):
+                sub = apply_target_encoding_state(sub, bundle_metadata["target_encoding_state"])
+            model, _ = load_model_bundle(artifact_dir, insurer)
+            lt = bundle_metadata.get("log_target", default_log_target)
+            fill = predict_frame_with_model(
+                model, sub, bundle_metadata["feature_columns"], log_target=lt
+            ).to_numpy()
+            nan_m = np.isnan(pred_col)
+            pred_col[nan_m] = fill[nan_m]
+
+    return pred_col
+
+
 def main() -> None:
     args = parse_args()
     ensure_output_dirs()
@@ -87,26 +141,52 @@ def main() -> None:
 
     run_metadata_path = artifact_dir / "run_metadata.json"
     needs_fe = False
+    split_by_coverage = False
+    default_log_target = False
+    freq_state: dict | None = None
     if run_metadata_path.exists():
         run_meta = json.loads(run_metadata_path.read_text(encoding="utf-8"))
         needs_fe = run_meta.get("uses_engineered", False)
+        split_by_coverage = run_meta.get("split_by_coverage", False)
+        default_log_target = run_meta.get("log_target", False)
+        if needs_fe and run_meta.get("train_freq_from_train"):
+            rel = run_meta.get("frequency_encoding_state_file") or "frequency_encoding_state.json"
+            fp = artifact_dir / rel
+            if fp.exists():
+                freq_state = json.loads(fp.read_text(encoding="utf-8"))
+            else:
+                print(
+                    f"Warning: train_freq_from_train in run_metadata but missing {fp}; using global frequency encoding.",
+                    flush=True,
+                )
 
     summary_rows: list[dict] = []
     for block_name in blocks:
         frame, _, _, resolved_policy_path = load_locked_block(block_name, policy_path=policy_path)
         if needs_fe:
             print(f"Applying feature engineering to {block_name}...", flush=True)
-            frame = add_all_engineered_features(frame)
+            if freq_state is not None:
+                frame = add_all_engineered_features(frame, exclude_groups=["frequency_encoding"])
+                frame = apply_frequency_encoding_state(frame, freq_state)
+            else:
+                frame = add_all_engineered_features(frame)
             frame = frame.copy()
         predictions = pd.DataFrame({"quote_id": frame["quote_id"].to_numpy()})
         for insurer in INSURERS:
-            model, bundle_metadata = load_model_bundle(artifact_dir, insurer)
-            feature_columns = bundle_metadata["feature_columns"]
-            predictions[f"Insurer_{insurer}_price"] = predict_frame_with_model(
-                model,
-                frame,
-                feature_columns,
-            ).to_numpy()
+            if split_by_coverage:
+                predictions[f"Insurer_{insurer}_price"] = predict_insurer_column_split_coverage(
+                    frame, artifact_dir, insurer, default_log_target
+                )
+            else:
+                model, bundle_metadata = load_model_bundle(artifact_dir, insurer)
+                sub = frame.copy()
+                if bundle_metadata.get("target_encoding_state"):
+                    sub = apply_target_encoding_state(sub, bundle_metadata["target_encoding_state"])
+                feature_columns = bundle_metadata["feature_columns"]
+                lt = bundle_metadata.get("log_target", default_log_target)
+                predictions[f"Insurer_{insurer}_price"] = predict_frame_with_model(
+                    model, sub, feature_columns, log_target=lt
+                ).to_numpy()
 
         predictions = predictions[submission_columns()]
         output_path = output_dir / f"{block_name}_{args.output_prefix}.csv"

@@ -6,20 +6,36 @@ import json
 
 import pandas as pd
 
-from eda_block1_common import TABLES_DIR, ensure_output_dirs, load_block_csv, price_columns
-from validation_utils import (
-    DEFAULT_N_FOLDS,
-    DEFAULT_RANDOM_SEED,
-    assign_grouped_folds,
-    build_validation_spec,
-    compute_full_duplicate_hash,
-    compute_profile_hash,
-    fold_balance_summary,
-    insurer_coverage_summary,
-    leakage_check,
-    locked_block1_for_validation,
-    scoring_template,
-)
+try:
+    from eda_block1_common import TABLES_DIR, ensure_output_dirs, load_block_csv, price_columns
+    from validation_utils import (
+        DEFAULT_N_FOLDS,
+        DEFAULT_RANDOM_SEED,
+        assign_grouped_folds,
+        build_validation_spec,
+        compute_full_duplicate_hash,
+        compute_profile_hash,
+        fold_balance_summary,
+        insurer_coverage_summary,
+        leakage_check,
+        locked_block1_for_validation,
+        scoring_template,
+    )
+except ModuleNotFoundError:
+    from scripts.eda_block1_common import TABLES_DIR, ensure_output_dirs, load_block_csv, price_columns
+    from scripts.validation_utils import (
+        DEFAULT_N_FOLDS,
+        DEFAULT_RANDOM_SEED,
+        assign_grouped_folds,
+        build_validation_spec,
+        compute_full_duplicate_hash,
+        compute_profile_hash,
+        fold_balance_summary,
+        insurer_coverage_summary,
+        leakage_check,
+        locked_block1_for_validation,
+        scoring_template,
+    )
 
 
 REPORTS_DIR = TABLES_DIR.parent
