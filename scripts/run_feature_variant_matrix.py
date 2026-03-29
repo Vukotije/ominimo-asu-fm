@@ -10,6 +10,7 @@ import pandas as pd
 
 try:
     from eda_block1_common import REPORTS_DIR, TABLES_DIR, ensure_output_dirs
+    from feature_engineering import add_all_engineered_features
     from train_baseline_utils import (
         BASELINE_PARAMS,
         CURRENT_DEFAULT_VARIANT,
@@ -25,6 +26,7 @@ try:
     )
 except ModuleNotFoundError:
     from scripts.eda_block1_common import REPORTS_DIR, TABLES_DIR, ensure_output_dirs
+    from scripts.feature_engineering import add_all_engineered_features
     from scripts.train_baseline_utils import (
         BASELINE_PARAMS,
         CURRENT_DEFAULT_VARIANT,
@@ -295,16 +297,27 @@ def main() -> None:
     fold_score_rows: list[dict] = []
     train_row_stats_rows: list[dict] = []
     raw_profile_columns = raw_profile_feature_columns(metadata)
+    engineered_frame: pd.DataFrame | None = None
+
+    if any(feature_variant_spec(variant_id).get("uses_engineered") for variant_id in selected_variants):
+        # Materialize FE once so engineered variants discover the full fe_* column set.
+        engineered_frame = add_all_engineered_features(frame.copy()).copy()
 
     for variant_id in selected_variants:
         variant_spec = feature_variant_spec(variant_id)
+        variant_frame = engineered_frame if variant_spec.get("uses_engineered") else frame
         for insurer in selected_insurers:
             target_column = insurer_target_column(insurer)
-            feature_columns = baseline_feature_columns(metadata, insurer, variant_id=variant_id)
+            feature_columns = baseline_feature_columns(
+                metadata,
+                insurer,
+                variant_id=variant_id,
+                frame=variant_frame,
+            )
             required_columns = unique_preserving_order(
                 ["quote_id", "fold_id", target_column, *feature_columns, *raw_profile_columns]
             )
-            insurer_frame = frame.loc[frame[target_column].notna(), required_columns].copy()
+            insurer_frame = variant_frame.loc[variant_frame[target_column].notna(), required_columns].copy()
 
             for fold_id in selected_fold_ids:
                 train_frame = insurer_frame.loc[insurer_frame["fold_id"] != fold_id].copy()

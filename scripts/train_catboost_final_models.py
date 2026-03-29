@@ -13,6 +13,7 @@ try:
     from feature_engineering import add_all_engineered_features
     from train_baseline_utils import (
         BASELINE_PARAMS,
+        CURRENT_DEFAULT_VARIANT,
         NAMED_PARAM_PRESETS,
         artifact_dir_for_prefix,
         feature_variant_spec,
@@ -25,6 +26,7 @@ except ModuleNotFoundError:
     from scripts.feature_engineering import add_all_engineered_features
     from scripts.train_baseline_utils import (
         BASELINE_PARAMS,
+        CURRENT_DEFAULT_VARIANT,
         NAMED_PARAM_PRESETS,
         artifact_dir_for_prefix,
         feature_variant_spec,
@@ -101,8 +103,8 @@ def main() -> None:
     artifact_dir = Path(args.artifact_dir) if args.artifact_dir else artifact_dir_for_prefix(args.output_prefix)
     artifact_dir.mkdir(parents=True, exist_ok=True)
 
-    variant_id = args.feature_variant
-    needs_fe = variant_id is not None and feature_variant_spec(variant_id).get("uses_engineered")
+    variant_id = args.feature_variant or CURRENT_DEFAULT_VARIANT
+    needs_fe = feature_variant_spec(variant_id).get("uses_engineered")
 
     frame, metadata, policy, policy_path = load_final_training_frame(
         policy_path=Path(args.policy_path) if args.policy_path else None
@@ -124,7 +126,7 @@ def main() -> None:
             insurer=insurer,
             params=params,
             train_limit=args.train_limit,
-            variant_id=variant_id or "raw_derived_deductible_with_sparse",
+            variant_id=variant_id,
         )
         bundle_metadata = {
             "insurer": insurer,

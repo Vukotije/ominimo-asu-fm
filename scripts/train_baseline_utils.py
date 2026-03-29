@@ -61,7 +61,7 @@ DEFAULT_FINAL_MODEL_ROOT = ROOT_DIR / "artifacts" / "models"
 DEFAULT_SUBMISSIONS_DIR = ROOT_DIR / "submissions"
 ALL_DEDUCTIBLE_COLUMNS = [f"Insurer_{letter}_deductible" for letter in "ABCDEFGHIJK"]
 
-DEFAULT_FEATURE_VARIANT = "raw_derived_deductible_with_sparse"
+DEFAULT_FEATURE_VARIANT = "engineered_v1_all_deductibles"
 CURRENT_DEFAULT_VARIANT = DEFAULT_FEATURE_VARIANT
 FEATURE_VARIANT_ORDER = [
     "raw_only",

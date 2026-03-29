@@ -13,6 +13,7 @@ try:
     from feature_engineering import add_all_engineered_features, add_target_encoding
     from train_baseline_utils import (
         BASELINE_PARAMS,
+        CURRENT_DEFAULT_VARIANT,
         NAMED_PARAM_PRESETS,
         PER_INSURER_OVERRIDES,
         available_feature_variants,
@@ -33,6 +34,7 @@ except ModuleNotFoundError:
     from scripts.feature_engineering import add_all_engineered_features, add_target_encoding
     from scripts.train_baseline_utils import (
         BASELINE_PARAMS,
+        CURRENT_DEFAULT_VARIANT,
         NAMED_PARAM_PRESETS,
         PER_INSURER_OVERRIDES,
         available_feature_variants,
@@ -70,7 +72,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--feature-variant",
         default=None,
-        help="Feature variant id (e.g. engineered_v1_all_deductibles). Default: raw_derived_deductible_with_sparse.",
+        help=f"Feature variant id (e.g. engineered_v1_all_deductibles). Default: {CURRENT_DEFAULT_VARIANT}.",
     )
     parser.add_argument(
         "--params-preset",
@@ -320,8 +322,8 @@ def main() -> None:
     args = parse_args()
     ensure_output_dirs()
 
-    variant_id = args.feature_variant
-    needs_fe = variant_id is not None and feature_variant_spec(variant_id).get("uses_engineered")
+    variant_id = args.feature_variant or CURRENT_DEFAULT_VARIANT
+    needs_fe = feature_variant_spec(variant_id).get("uses_engineered")
 
     print("Loading data...", flush=True)
     frame, metadata, _ = load_training_frame_with_folds()
@@ -347,7 +349,7 @@ def main() -> None:
 
     output_prefix = args.output_prefix or default_output_prefix(args, selected_insurers, selected_fold_ids, all_fold_ids)
     print(
-        f"Config: variant={variant_id or 'default'} preset={args.params_preset or 'baseline'} "
+        f"Config: variant={variant_id} preset={args.params_preset or 'baseline'} "
         f"iterations={params['iterations']} depth={params.get('depth')} lr={params.get('learning_rate')}",
         flush=True,
     )
@@ -395,7 +397,7 @@ def main() -> None:
     coverage_path.write_text(json.dumps(coverage, indent=2), encoding="utf-8")
     scope_lines = [
         f"- Split mode: `{args.split_mode}`",
-        f"- Feature variant: `{variant_id or 'default'}`",
+        f"- Feature variant: `{variant_id}`",
         f"- Params preset: `{args.params_preset or 'baseline'}`",
         f"- Insurers: `{', '.join(selected_insurers)}`",
         f"- Folds: `{', '.join(str(fold_id) for fold_id in selected_fold_ids)}`",
@@ -414,7 +416,7 @@ def main() -> None:
         coverage,
         params,
         report_path,
-        run_label=f"CatBoost ({variant_id or 'baseline'})",
+        run_label=f"CatBoost ({variant_id})",
         scope_lines=scope_lines,
         validation_label=(
             "grouped 5-fold CV from `reports/tables/block1_grouped_cv_folds.csv`"

@@ -44,6 +44,44 @@ def engineered_column_names(frame: pd.DataFrame, groups: list[str] | None = None
     return [c for c in enriched.columns if c not in before]
 
 
+def _cut_code_series(
+    series: pd.Series,
+    bins: list[float],
+    include_lowest: bool = True,
+) -> pd.Series:
+    """Return stable float bin codes with NaN preserved for missing values."""
+    return pd.cut(series, bins=bins, labels=False, include_lowest=include_lowest).astype("float64")
+
+
+def _age_bin_codes(age: pd.Series) -> pd.Series:
+    return _cut_code_series(age, bins=[0, 24, 34, 44, 54, 64, np.inf], include_lowest=True)
+
+
+def _claim_free_bin_codes(claim_free_years: pd.Series) -> pd.Series:
+    return _cut_code_series(
+        claim_free_years,
+        bins=[-np.inf, -1, 0, 2, 5, 10, 15, np.inf],
+        include_lowest=True,
+    )
+
+
+def _vehicle_value_bin_codes(vehicle_value_new: pd.Series) -> pd.Series:
+    # Fixed bins avoid train-fitted thresholds and stay stable across blocks.
+    return _cut_code_series(
+        vehicle_value_new.clip(lower=0),
+        bins=[0, 8000, 15000, 25000, 40000, np.inf],
+        include_lowest=True,
+    )
+
+
+def _vehicle_power_bin_codes(vehicle_power: pd.Series) -> pd.Series:
+    return _cut_code_series(
+        vehicle_power.clip(lower=0),
+        bins=[0, 70, 100, 130, 170, np.inf],
+        include_lowest=True,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Group 1: Cross-insurer deductible features
 # ---------------------------------------------------------------------------
@@ -136,7 +174,114 @@ def add_interaction_features(frame: pd.DataFrame) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
-# Group 2b: Targeted features for hard insurers (E, I, K)
+# Group 2b: Coverage / risk regime surfaces (row-wise only)
+# ---------------------------------------------------------------------------
+
+@_register("risk_surfaces_v2")
+def add_risk_surfaces_v2(frame: pd.DataFrame) -> pd.DataFrame:
+    extras: dict[str, pd.Series] = {}
+
+    coverage = frame.get("coverage")
+    age = frame.get("contractor_age")
+    cfy = frame.get("claim_free_years")
+    vehicle_value = frame.get("vehicle_value_new")
+    vehicle_power = frame.get("vehicle_power")
+    payment_frequency = frame.get("payment_frequency")
+
+    age_code = _age_bin_codes(age) if age is not None else None
+    cfy_code = _claim_free_bin_codes(cfy) if cfy is not None else None
+    value_code = _vehicle_value_bin_codes(vehicle_value) if vehicle_value is not None else None
+    power_code = _vehicle_power_bin_codes(vehicle_power) if vehicle_power is not None else None
+    log_value = np.log1p(vehicle_value.clip(lower=0)) if vehicle_value is not None else None
+    log_power = np.log1p(vehicle_power.clip(lower=0)) if vehicle_power is not None else None
+
+    cov_mtpl = cov_limited = cov_casco = cov_code = None
+    if coverage is not None:
+        cov_mtpl = (coverage == "mtpl").astype("float64")
+        cov_limited = (coverage == "limited_casco").astype("float64")
+        cov_casco = (coverage == "casco").astype("float64")
+        cov_code = coverage.map(COVERAGE_MAP).astype("float64")
+
+        extras["fe_cov_is_mtpl_v2"] = cov_mtpl
+        extras["fe_cov_is_limited_casco_v2"] = cov_limited
+        extras["fe_cov_is_casco_v2"] = cov_casco
+
+        if age is not None:
+            extras["fe_age_x_cov_mtpl_v2"] = age * cov_mtpl
+            extras["fe_age_x_cov_limited_casco_v2"] = age * cov_limited
+            extras["fe_age_x_cov_casco_v2"] = age * cov_casco
+        if cfy is not None:
+            extras["fe_claim_years_x_cov_mtpl_v2"] = cfy * cov_mtpl
+            extras["fe_claim_years_x_cov_limited_casco_v2"] = cfy * cov_limited
+            extras["fe_claim_years_x_cov_casco_v2"] = cfy * cov_casco
+        if log_value is not None:
+            extras["fe_log_value_x_cov_mtpl_v2"] = log_value * cov_mtpl
+            extras["fe_log_value_x_cov_limited_casco_v2"] = log_value * cov_limited
+            extras["fe_log_value_x_cov_casco_v2"] = log_value * cov_casco
+        if log_power is not None:
+            extras["fe_log_power_x_cov_mtpl_v2"] = log_power * cov_mtpl
+            extras["fe_log_power_x_cov_limited_casco_v2"] = log_power * cov_limited
+            extras["fe_log_power_x_cov_casco_v2"] = log_power * cov_casco
+
+    if age_code is not None and cfy_code is not None:
+        extras["fe_age_cfy_surface_tier_v2"] = age_code * 7 + cfy_code
+
+        if value_code is not None:
+            extras["fe_age_cfy_value_surface_tier_v2"] = age_code * 35 + cfy_code * 5 + value_code
+        if power_code is not None:
+            extras["fe_age_cfy_power_surface_tier_v2"] = age_code * 35 + cfy_code * 5 + power_code
+
+    if cfy is not None and log_value is not None:
+        extras["fe_claim_years_x_log_value_v2"] = cfy * log_value
+    if cfy is not None and log_power is not None:
+        extras["fe_claim_years_x_log_power_v2"] = cfy * log_power
+    if age is not None and cfy is not None and log_value is not None:
+        extras["fe_age_x_claim_years_x_log_value_v2"] = age * cfy * log_value
+    if age is not None and cfy is not None and log_power is not None:
+        extras["fe_age_x_claim_years_x_log_power_v2"] = age * cfy * log_power
+
+    young_or_lowexp = None
+    if age is not None and cfy is not None:
+        young_or_lowexp = ((age < 35) | (cfy <= 2)).astype("float64")
+        extras["fe_young_or_lowexp_v2"] = young_or_lowexp
+    if young_or_lowexp is not None and value_code is not None:
+        extras["fe_young_or_lowexp_high_value_v2"] = young_or_lowexp * (value_code >= 3).astype("float64")
+    if young_or_lowexp is not None and power_code is not None:
+        extras["fe_young_or_lowexp_high_power_v2"] = young_or_lowexp * (power_code >= 3).astype("float64")
+
+    if payment_frequency is not None:
+        yearly = (payment_frequency == "yearly").astype("float64")
+        # Block 1 yearly rows only score for insurer A, so keep these features explicit.
+        extras["fe_a_yearly_regime_v2"] = yearly
+
+        if age_code is not None:
+            extras["fe_a_yearly_age_tier_v2"] = yearly * age_code
+        if cfy_code is not None:
+            extras["fe_a_yearly_claim_tier_v2"] = yearly * cfy_code
+        if value_code is not None:
+            extras["fe_a_yearly_value_tier_v2"] = yearly * value_code
+        if power_code is not None:
+            extras["fe_a_yearly_power_tier_v2"] = yearly * power_code
+        if log_value is not None:
+            extras["fe_a_yearly_x_log_value_v2"] = yearly * log_value
+        if log_power is not None:
+            extras["fe_a_yearly_x_log_power_v2"] = yearly * log_power
+        if young_or_lowexp is not None:
+            extras["fe_a_yearly_young_or_lowexp_v2"] = yearly * young_or_lowexp
+        if cov_mtpl is not None and cov_limited is not None and cov_casco is not None:
+            extras["fe_a_yearly_mtpl_v2"] = yearly * cov_mtpl
+            extras["fe_a_yearly_limited_casco_v2"] = yearly * cov_limited
+            extras["fe_a_yearly_casco_v2"] = yearly * cov_casco
+        if cov_code is not None and age_code is not None:
+            extras["fe_a_yearly_cov_age_surface_v2"] = yearly * (cov_code * 10 + age_code)
+        if cfy_code is not None and value_code is not None:
+            extras["fe_a_yearly_claim_value_surface_v2"] = yearly * (cfy_code * 5 + value_code)
+
+    return frame.assign(**extras)
+
+
+# ---------------------------------------------------------------------------
+# Group 2c: Targeted features for hard insurers (E, I, K)
 # ---------------------------------------------------------------------------
 
 @_register("hard_insurer_targets")
@@ -449,6 +594,10 @@ def apply_feature_groups(
     return frame
 
 
-def add_all_engineered_features(frame: pd.DataFrame) -> pd.DataFrame:
-    """Apply every registered feature group."""
-    return apply_feature_groups(frame)
+def add_all_engineered_features(
+    frame: pd.DataFrame,
+    include: list[str] | None = None,
+    exclude: list[str] | None = None,
+) -> pd.DataFrame:
+    """Apply registered feature groups; use include/exclude to toggle groups such as risk_surfaces_v2."""
+    return apply_feature_groups(frame, include=include, exclude=exclude)
