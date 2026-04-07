@@ -21,19 +21,12 @@ env/
 .DS_Store
 Thumbs.db
 
-# Generated analysis artifacts
+# Generated analysis artifacts (keep report .md files, ignore heavy outputs)
 reports/figures/
 reports/tables/
 
-# Common future artifacts
-models/
-artifacts/
-outputs/
+# Model artifacts and submissions
+artifacts/models/*/
 submissions/
+outputs/
 logs/
-reports/
-# Python
-venv/
-.venv/
-__pycache__/
-*.py[cod]

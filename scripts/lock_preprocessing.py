@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+"""Apply locked column policy across all blocks, check alignment, and write preprocessing contract."""
 
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ from eda_block1_common import (
     BLOCK_PATHS,
     DROP_MISSING_THRESHOLD,
     IDENTIFIER_COLUMNS,
+    REPORTS_DIR,
     REVIEW_MISSING_THRESHOLD,
     TABLES_DIR,
     apply_locked_preprocessing,
@@ -20,9 +22,6 @@ from eda_block1_common import (
     ensure_output_dirs,
     load_block_csv,
 )
-
-
-REPORTS_DIR = TABLES_DIR.parent
 
 
 def build_block_summary(frame: pd.DataFrame, metadata: dict) -> pd.DataFrame:

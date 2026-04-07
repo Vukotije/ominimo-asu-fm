@@ -18,7 +18,7 @@ import numpy as np
 import pandas as pd
 import seaborn as sns
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from eda_block1_common import FIGURES_DIR, ensure_output_dirs, price_columns
 from eda_block1_preprocess import preprocess_block1

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+"""Validation primitives: profile hashing, grouped fold assignment, MAE scoring, and leakage checks."""
 
 from __future__ import annotations
 

@@ -31,11 +31,13 @@ try:
     from train_baseline_utils import (
         ALL_DEDUCTIBLE_COLUMNS,
         BASELINE_PARAMS,
+        INSURERS,
         NAMED_PARAM_PRESETS,
         baseline_feature_columns,
         build_fold_score_row,
         insurer_target_column,
         load_training_frame_with_folds,
+        parse_insurers,
         summarize_fold_scores,
         train_single_fold_model,
         unique_preserving_order,
@@ -46,18 +48,17 @@ except ModuleNotFoundError:
     from scripts.train_baseline_utils import (
         ALL_DEDUCTIBLE_COLUMNS,
         BASELINE_PARAMS,
+        INSURERS,
         NAMED_PARAM_PRESETS,
         baseline_feature_columns,
         build_fold_score_row,
         insurer_target_column,
         load_training_frame_with_folds,
+        parse_insurers,
         summarize_fold_scores,
         train_single_fold_model,
         unique_preserving_order,
     )
-
-
-INSURERS = list("ABCDEFGHIJK")
 
 
 def parse_args() -> argparse.Namespace:
@@ -70,10 +71,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--params-preset", default=None, choices=list(NAMED_PARAM_PRESETS.keys()))
     parser.add_argument("--output-prefix", default="fe_ablation")
     return parser.parse_args()
-
-
-def parse_insurers(raw: str) -> list[str]:
-    return [v.strip().upper() for v in raw.split(",") if v.strip()]
 
 
 def parse_folds(raw: str, available: list[int]) -> list[int]:

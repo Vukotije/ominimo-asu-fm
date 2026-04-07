@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
+"""Run base preprocessing pipeline on Block 1 and save summary artifacts."""
 
 from __future__ import annotations
 
 import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pandas as pd
 

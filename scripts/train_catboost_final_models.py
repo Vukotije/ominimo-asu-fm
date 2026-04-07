@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+"""Train final CatBoost models on full Block 1 and save model bundles for inference."""
 
 from __future__ import annotations
 
@@ -25,6 +26,7 @@ try:
     )
     from train_baseline_utils import (
         BASELINE_PARAMS,
+        INSURERS,
         MIN_COVERAGE_SPLIT_ROWS,
         NAMED_PARAM_PRESETS,
         artifact_dir_for_prefix,
@@ -35,6 +37,7 @@ try:
         load_final_training_frame,
         log_target_for_insurer,
         params_for_insurer,
+        parse_insurers,
         save_model_bundle,
         train_catboost_on_frame,
         train_full_insurer_model,
@@ -56,6 +59,7 @@ except ModuleNotFoundError:
     )
     from scripts.train_baseline_utils import (
         BASELINE_PARAMS,
+        INSURERS,
         MIN_COVERAGE_SPLIT_ROWS,
         NAMED_PARAM_PRESETS,
         artifact_dir_for_prefix,
@@ -66,13 +70,11 @@ except ModuleNotFoundError:
         load_final_training_frame,
         log_target_for_insurer,
         params_for_insurer,
+        parse_insurers,
         save_model_bundle,
         train_catboost_on_frame,
         train_full_insurer_model,
     )
-
-
-INSURERS = list("ABCDEFGHIJK")
 
 
 def parse_args() -> argparse.Namespace:
@@ -123,14 +125,6 @@ def parse_args() -> argparse.Namespace:
         help="JSON with per-insurer bias correction factors from CV OOF (saved by train_catboost_baselines.py).",
     )
     return parser.parse_args()
-
-
-def parse_insurers(raw_value: str) -> list[str]:
-    insurers = [value.strip().upper() for value in raw_value.split(",") if value.strip()]
-    invalid = [value for value in insurers if value not in INSURERS]
-    if invalid:
-        raise ValueError(f"Unknown insurers: {invalid}")
-    return insurers
 
 
 def write_training_markdown(

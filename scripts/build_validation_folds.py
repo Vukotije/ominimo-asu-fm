@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+"""Build grouped 5-fold CV assignments on Block 1 using profile hashes."""
 
 from __future__ import annotations
 
@@ -7,7 +8,7 @@ import json
 import pandas as pd
 
 try:
-    from eda_block1_common import TABLES_DIR, ensure_output_dirs, load_block_csv, price_columns
+    from eda_block1_common import REPORTS_DIR, TABLES_DIR, ensure_output_dirs, load_block_csv, price_columns
     from validation_utils import (
         DEFAULT_N_FOLDS,
         DEFAULT_RANDOM_SEED,
@@ -22,7 +23,7 @@ try:
         scoring_template,
     )
 except ModuleNotFoundError:
-    from scripts.eda_block1_common import TABLES_DIR, ensure_output_dirs, load_block_csv, price_columns
+    from scripts.eda_block1_common import REPORTS_DIR, TABLES_DIR, ensure_output_dirs, load_block_csv, price_columns
     from scripts.validation_utils import (
         DEFAULT_N_FOLDS,
         DEFAULT_RANDOM_SEED,
@@ -36,9 +37,6 @@ except ModuleNotFoundError:
         locked_block1_for_validation,
         scoring_template,
     )
-
-
-REPORTS_DIR = TABLES_DIR.parent
 
 
 def build_fold_table(frame: pd.DataFrame, hash_columns: list[str], n_folds: int) -> tuple[pd.DataFrame, pd.Series, pd.Series]:

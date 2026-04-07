@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+"""Systematic comparison of all named feature variants across grouped CV."""
 
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ try:
     from train_baseline_utils import (
         BASELINE_PARAMS,
         CURRENT_DEFAULT_VARIANT,
+        INSURERS,
         aggregate_duplicate_profiles_for_training,
         available_feature_variants,
         baseline_feature_columns,
@@ -20,14 +22,18 @@ try:
         feature_variant_spec,
         insurer_target_column,
         load_training_frame_with_folds,
+        parse_fold_ids,
+        parse_insurers,
         raw_profile_feature_columns,
         train_single_fold_model,
+        unique_preserving_order,
     )
 except ModuleNotFoundError:
     from scripts.eda_block1_common import REPORTS_DIR, TABLES_DIR, ensure_output_dirs
     from scripts.train_baseline_utils import (
         BASELINE_PARAMS,
         CURRENT_DEFAULT_VARIANT,
+        INSURERS,
         aggregate_duplicate_profiles_for_training,
         available_feature_variants,
         baseline_feature_columns,
@@ -35,12 +41,12 @@ except ModuleNotFoundError:
         feature_variant_spec,
         insurer_target_column,
         load_training_frame_with_folds,
+        parse_fold_ids,
+        parse_insurers,
         raw_profile_feature_columns,
         train_single_fold_model,
+        unique_preserving_order,
     )
-
-
-INSURERS = list("ABCDEFGHIJK")
 REFERENCE_VARIANT = "raw_only"
 
 
@@ -56,24 +62,6 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def parse_insurers(raw_value: str) -> list[str]:
-    insurers = [value.strip().upper() for value in raw_value.split(",") if value.strip()]
-    invalid = [value for value in insurers if value not in INSURERS]
-    if invalid:
-        raise ValueError(f"Unknown insurers: {invalid}")
-    return insurers
-
-
-def parse_fold_ids(raw_value: str, available_fold_ids: list[int]) -> list[int]:
-    if raw_value.strip().lower() == "all":
-        return available_fold_ids
-    fold_ids = sorted({int(value.strip()) for value in raw_value.split(",") if value.strip()})
-    invalid = [value for value in fold_ids if value not in available_fold_ids]
-    if invalid:
-        raise ValueError(f"Unknown fold ids: {invalid}")
-    return fold_ids
-
-
 def parse_variant_ids(raw_value: str) -> list[str]:
     all_variants = available_feature_variants()
     if raw_value.strip().lower() == "all":
@@ -83,16 +71,6 @@ def parse_variant_ids(raw_value: str) -> list[str]:
     if invalid:
         raise ValueError(f"Unknown feature variants: {invalid}")
     return variants
-
-
-def unique_preserving_order(columns: list[str]) -> list[str]:
-    seen: set[str] = set()
-    output: list[str] = []
-    for column in columns:
-        if column not in seen:
-            seen.add(column)
-            output.append(column)
-    return output
 
 
 def build_variant_summary(fold_scores: pd.DataFrame) -> pd.DataFrame:

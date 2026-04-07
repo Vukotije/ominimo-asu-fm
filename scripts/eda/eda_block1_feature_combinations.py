@@ -6,11 +6,15 @@ from __future__ import annotations
 
 import itertools
 import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import numpy as np
 import pandas as pd
 
-from eda_block1_common import TABLES_DIR, ensure_output_dirs, price_columns
+from eda_block1_common import TABLES_DIR, ensure_output_dirs, eta_squared, price_columns
 from eda_block1_preprocess import preprocess_block1
 
 REPORT_PATH = TABLES_DIR.parent / "block1_feature_combinations.md"
@@ -34,29 +38,12 @@ TOP_PAIR_COUNT = 25
 TOP_SEGMENT_COUNT = 5
 
 
-def _eta_squared(category: pd.Series, numeric: pd.Series) -> tuple[float, int]:
-    """Correlation ratio eta^2 for categorical vs numeric (0..1)."""
-    mask = category.notna() & numeric.notna()
-    c = category[mask].astype("string")
-    y = numeric[mask].astype(float)
-    if len(y) < 2 or c.nunique() < 2:
-        return float("nan"), int(mask.sum())
-
-    overall_mean = y.mean()
-    ss_total = ((y - overall_mean) ** 2).sum()
-    if ss_total == 0:
-        return float("nan"), int(len(y))
-
-    ss_between = 0.0
-    for _, group in y.groupby(c):
-        ss_between += len(group) * (group.mean() - overall_mean) ** 2
-    return float(ss_between / ss_total), int(len(y))
 
 
 def _single_feature_impact(frame: pd.DataFrame, target: str, features: list[str]) -> pd.DataFrame:
     rows = []
     for feature in features:
-        eta2, n = _eta_squared(frame[feature], frame[target])
+        eta2, n = eta_squared(frame[feature], frame[target])
         rows.append(
             {
                 "feature": feature,
@@ -87,7 +74,7 @@ def _pair_feature_impact(
             + " | "
             + subset[feature_b].astype("string").fillna("<NA>")
         )
-        eta2_pair, _ = _eta_squared(combined, subset[target])
+        eta2_pair, _ = eta_squared(combined, subset[target])
 
         eta_a = single_lookup.get(feature_a, np.nan)
         eta_b = single_lookup.get(feature_b, np.nan)

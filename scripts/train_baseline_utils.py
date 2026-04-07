@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+"""CatBoost training utilities: parameter presets, feature variants, model I/O, and scoring helpers."""
 
 from __future__ import annotations
 
@@ -92,8 +93,29 @@ DEFAULT_POLICY_PATH = TABLES_DIR / "preprocessing_column_policy.csv"
 DEFAULT_FINAL_MODEL_ROOT = ROOT_DIR / "artifacts" / "models"
 DEFAULT_SUBMISSIONS_DIR = ROOT_DIR / "submissions"
 ALL_DEDUCTIBLE_COLUMNS = [f"Insurer_{letter}_deductible" for letter in "ABCDEFGHIJK"]
+INSURERS = list("ABCDEFGHIJK")
 
 MIN_COVERAGE_SPLIT_ROWS = 15000
+
+
+def parse_insurers(raw_value: str) -> list[str]:
+    """Parse a comma-separated insurer string like 'A,B,C' into a validated list."""
+    insurers = [v.strip().upper() for v in raw_value.split(",") if v.strip()]
+    invalid = [v for v in insurers if v not in INSURERS]
+    if invalid:
+        raise ValueError(f"Unknown insurers: {invalid}")
+    return insurers
+
+
+def parse_fold_ids(raw_value: str, available_fold_ids: list[int]) -> list[int]:
+    """Parse a comma-separated fold string or 'all' into a validated list of fold ids."""
+    if raw_value.strip().lower() == "all":
+        return available_fold_ids
+    fold_ids = sorted({int(v.strip()) for v in raw_value.split(",") if v.strip()})
+    invalid = [v for v in fold_ids if v not in available_fold_ids]
+    if invalid:
+        raise ValueError(f"Unknown fold ids: {invalid}")
+    return fold_ids
 
 DEFAULT_FEATURE_VARIANT = "raw_derived_deductible_with_sparse"
 CURRENT_DEFAULT_VARIANT = DEFAULT_FEATURE_VARIANT

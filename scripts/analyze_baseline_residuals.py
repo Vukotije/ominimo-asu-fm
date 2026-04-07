@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+"""Analyze OOF residuals by insurer and segment to identify bias hotspots."""
 
 from __future__ import annotations
 

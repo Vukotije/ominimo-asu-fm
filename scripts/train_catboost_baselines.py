@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+"""Grouped-CV CatBoost training with per-insurer overrides, coverage splits, and OOF bias correction."""
 
 from __future__ import annotations
 
@@ -25,6 +26,7 @@ try:
     )
     from train_baseline_utils import (
         BASELINE_PARAMS,
+        INSURERS,
         MIN_COVERAGE_SPLIT_ROWS,
         NAMED_PARAM_PRESETS,
         PER_INSURER_OVERRIDES,
@@ -37,6 +39,8 @@ try:
         insurer_target_column,
         load_training_frame_with_folds,
         log_target_for_insurer,
+        parse_fold_ids,
+        parse_insurers,
         summarize_fold_scores,
         train_single_fold_model,
         verify_oof_coverage,
@@ -60,6 +64,7 @@ except ModuleNotFoundError:
     )
     from scripts.train_baseline_utils import (
         BASELINE_PARAMS,
+        INSURERS,
         MIN_COVERAGE_SPLIT_ROWS,
         NAMED_PARAM_PRESETS,
         PER_INSURER_OVERRIDES,
@@ -72,15 +77,14 @@ except ModuleNotFoundError:
         insurer_target_column,
         load_training_frame_with_folds,
         log_target_for_insurer,
+        parse_fold_ids,
+        parse_insurers,
         summarize_fold_scores,
         train_single_fold_model,
         verify_oof_coverage,
         write_baseline_markdown,
     )
     from scripts.validation_utils import DEFAULT_RANDOM_SEED
-
-
-INSURERS = list("ABCDEFGHIJK")
 
 
 def parse_args() -> argparse.Namespace:
@@ -139,24 +143,6 @@ def parse_args() -> argparse.Namespace:
         help="Target encoding smoothing (only with --target-encoding). Default 20.",
     )
     return parser.parse_args()
-
-
-def parse_insurers(raw_value: str) -> list[str]:
-    insurers = [value.strip().upper() for value in raw_value.split(",") if value.strip()]
-    invalid = [value for value in insurers if value not in INSURERS]
-    if invalid:
-        raise ValueError(f"Unknown insurers: {invalid}")
-    return insurers
-
-
-def parse_fold_ids(raw_value: str, available_fold_ids: list[int]) -> list[int]:
-    if raw_value.strip().lower() == "all":
-        return available_fold_ids
-    fold_ids = sorted({int(value.strip()) for value in raw_value.split(",") if value.strip()})
-    invalid = [value for value in fold_ids if value not in available_fold_ids]
-    if invalid:
-        raise ValueError(f"Unknown fold ids: {invalid}")
-    return fold_ids
 
 
 def build_random_row_fold_assignments(frame: pd.DataFrame, n_folds: int) -> pd.Series:

@@ -7,10 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
-SCRIPTS = ROOT / "scripts"
+EDA_DIR = Path(__file__).resolve().parent
 
-# Executable scripts in order (eda_block1_common.py is import-only).
 STEPS = [
     "eda_block1_preprocess.py",
     "eda_block1_schema.py",
@@ -19,29 +17,26 @@ STEPS = [
 
 
 def python_for_project() -> Path:
+    root = EDA_DIR.parent.parent
     if sys.platform == "win32":
-        candidate = ROOT / "venv" / "Scripts" / "python.exe"
+        candidate = root / "venv" / "Scripts" / "python.exe"
     else:
-        candidate = ROOT / "venv" / "bin" / "python"
+        candidate = root / "venv" / "bin" / "python"
     if candidate.is_file():
         return candidate
     return Path(sys.executable)
 
 
 def main() -> int:
-    if not SCRIPTS.is_dir():
-        print(f"Missing scripts directory: {SCRIPTS}", file=sys.stderr)
-        return 1
-
     py = python_for_project()
     for name in STEPS:
-        path = SCRIPTS / name
+        path = EDA_DIR / name
         if not path.is_file():
             print(f"Missing {path}", file=sys.stderr)
             return 1
         cmd = [str(py), name]
-        print("+", " ".join(cmd), f"(cwd={SCRIPTS})", flush=True)
-        subprocess.run(cmd, cwd=SCRIPTS, check=True)
+        print("+", " ".join(cmd), f"(cwd={EDA_DIR})", flush=True)
+        subprocess.run(cmd, cwd=EDA_DIR, check=True)
     print("All scripts finished.", flush=True)
     return 0
 

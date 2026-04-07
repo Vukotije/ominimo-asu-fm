@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
+"""Analyze duplicate and near-duplicate raw profiles in Block 1."""
 
 from __future__ import annotations
 
 import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import matplotlib
 

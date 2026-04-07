@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+"""Shared constants, data loaders, date parsing, and preprocessing utilities for Block 1 EDA and modeling."""
 
 from __future__ import annotations
 
@@ -345,3 +346,20 @@ def apply_locked_preprocessing(
         "reference_date": reference_date.strftime("%Y-%m-%d"),
     }
     return frame, metadata, policy
+
+
+def eta_squared(category: pd.Series, numeric: pd.Series) -> tuple[float, int]:
+    """Correlation ratio eta-squared for categorical vs numeric (0..1)."""
+    mask = category.notna() & numeric.notna()
+    c = category[mask].astype("string")
+    y = numeric[mask].astype(float)
+    if len(y) < 2 or c.nunique() < 2:
+        return float("nan"), int(mask.sum())
+    overall_mean = y.mean()
+    ss_total = ((y - overall_mean) ** 2).sum()
+    if ss_total == 0:
+        return float("nan"), int(len(y))
+    ss_between = 0.0
+    for _, group in y.groupby(c):
+        ss_between += len(group) * (group.mean() - overall_mean) ** 2
+    return float(ss_between / ss_total), int(len(y))

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+"""Generate Block 2/Block 3 submission CSVs from saved CatBoost model bundles."""
 
 from __future__ import annotations
 
@@ -20,6 +21,7 @@ try:
     )
     from train_baseline_utils import (
         DEFAULT_SUBMISSIONS_DIR,
+        INSURERS,
         artifact_dir_for_prefix,
         load_locked_block,
         load_model_bundle,
@@ -36,14 +38,12 @@ except ModuleNotFoundError:
     )
     from scripts.train_baseline_utils import (
         DEFAULT_SUBMISSIONS_DIR,
+        INSURERS,
         artifact_dir_for_prefix,
         load_locked_block,
         load_model_bundle,
         predict_frame_with_model,
     )
-
-
-INSURERS = list("ABCDEFGHIJK")
 VALID_BLOCKS = {"block2", "block3"}
 
 
